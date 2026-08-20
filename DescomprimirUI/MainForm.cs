@@ -23,30 +23,46 @@ namespace DescomprimirUI
         private ToolStripMenuItem menuLogErrors;
         private ToolStripMenuItem itemMenuPause;
 
+        // Tarjetas y Paneles Fluent
+        private Panel pnlHeroCard;
+        private Label lblHeroStatusDot;
+        private Label lblHeroStatusText;
+        private FlowLayoutPanel pnlHeroBadges;
+
+        private Panel pnlConfigOuter;
+        private FluentCardPanel cardConfig;
         private TableLayoutPanel tblConfig;
-        private TableLayoutPanel tblBottom;
-        private Panel pnlCenter;
-
         private Label lblSource;
-        private TextBox txtSource;
-        private Button btnBrowseSource;
-
         private Label lblDest;
-        private TextBox txtDest;
-        private Button btnBrowseDest;
-
         private Label lblBuffer;
+        private TextBox txtSource;
+        private TextBox txtDest;
+        private Button btnBrowseSource;
+        private Button btnBrowseDest;
         private NumericUpDown numBuffer;
         private Button btnOpenSettings;
 
-        private RichTextBox txtLog;
-        private FlatProgressBar progressBarCurrent;
-        private FlatProgressBar progressBarOverall;
-        private Label lblProgress;
+        private Panel pnlBottomActions;
+        private FluentCardPanel cardProgress;
+        private TableLayoutPanel tblProgress;
+        private Label lblProgressStatus;
         private Label lblCurrentBar;
         private Label lblOverallBar;
-        private Button btnPause;
+        private Label lblOverallPercentBadge;
+        private FlatProgressBar progressBarCurrent;
+        private FlatProgressBar progressBarOverall;
+
+        private Panel pnlLogOuter;
+        private FluentCardPanel cardLog;
+        private Panel pnlLogToolbar;
+        private RichTextBox txtLog;
+        private Button btnLogCopy;
+        private Button btnLogClear;
+        private CheckBox chkLogAutoScroll;
+
+        private FlowLayoutPanel pnlActionButtons;
         private Button btnAction;
+        private Button btnPause;
 
         private bool _isProcessing = false;
         private DecompressorEngine _engine;
@@ -57,6 +73,11 @@ namespace DescomprimirUI
 
         public MainForm()
         {
+            SetStyle(ControlStyles.OptimizedDoubleBuffer |
+                     ControlStyles.AllPaintingInWmPaint |
+                     ControlStyles.UserPaint |
+                     ControlStyles.ResizeRedraw, true);
+
             _engine = new DecompressorEngine();
             InitializeComponent();
 
@@ -75,63 +96,67 @@ namespace DescomprimirUI
             ApplyCurrentTheme();
         }
 
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            var effectiveTheme = SettingsManager.GetEffectiveTheme(SettingsManager.Current.Theme);
+            ThemeManager.ApplyImmersiveDarkMode(Handle, effectiveTheme == AppTheme.Dark);
+        }
+
         private void InitializeComponent()
         {
-            // Ventana Principal
-            Text = "Descompresor Inteligente - Multi-Formato & Volúmenes";
-            Size = new Size(860, 680);
-            MinimumSize = new Size(720, 560);
+            // --- VENTANA PRINCIPAL ---
+            Text = "Descompresor Inteligente - Suite de Alto Rendimiento";
+            Size = new Size(940, 750);
+            MinimumSize = new Size(800, 620);
             StartPosition = FormStartPosition.CenterScreen;
             Font = new Font("Segoe UI", 9F, FontStyle.Regular, GraphicsUnit.Point);
             AutoScaleMode = AutoScaleMode.Font;
+            AllowDrop = true;
+            DragEnter += MainForm_DragEnter;
+            DragDrop += MainForm_DragDrop;
 
-            // --- BARRA DE MENÚS SUPERIOR ---
+            // --- 1. MENÚ PRINCIPAL ---
             menuStripMain = new MenuStrip
             {
                 Dock = DockStyle.Top,
                 Font = new Font("Segoe UI", 9F)
             };
 
-            // Menú Archivo
             var menuFile = new ToolStripMenuItem("&Archivo");
             var itemSelectSource = new ToolStripMenuItem("Seleccionar &Origen...", null, (s, e) => BrowseFolder(txtSource));
             var itemSelectDest = new ToolStripMenuItem("Seleccionar &Destino...", null, (s, e) => BrowseFolder(txtDest));
             var itemExit = new ToolStripMenuItem("&Salir", null, (s, e) => Close()) { ShortcutKeys = Keys.Alt | Keys.F4 };
             menuFile.DropDownItems.AddRange(new ToolStripItem[] { itemSelectSource, itemSelectDest, new ToolStripSeparator(), itemExit });
 
-            // Menú Opciones / Configuración
             var menuOptions = new ToolStripMenuItem("&Opciones");
             var itemSettings = new ToolStripMenuItem("&Configuración y Preferencias...", null, (s, e) => OpenSettingsDialog())
             {
                 ShortcutKeys = Keys.Control | Keys.P
             };
 
-            // Submenú Temas
             var menuTheme = new ToolStripMenuItem("&Tema de Apariencia");
             menuThemeDark = new ToolStripMenuItem("&Oscuro", null, (s, e) => SetTheme(AppTheme.Dark));
             menuThemeLight = new ToolStripMenuItem("&Claro", null, (s, e) => SetTheme(AppTheme.Light));
             menuThemeSystem = new ToolStripMenuItem("Automático (&Sistema)", null, (s, e) => SetTheme(AppTheme.System));
             menuTheme.DropDownItems.AddRange(new ToolStripItem[] { menuThemeDark, menuThemeLight, menuThemeSystem });
 
-            // Submenú Nivel de Logs
             var menuLogLevel = new ToolStripMenuItem("&Nivel de Registro (Logs)");
             menuLogVerbose = new ToolStripMenuItem("&Completo / Detallado", null, (s, e) => SetLogLevel(AppLogLevel.Verbose));
-            menuLogSummary = new ToolStripMenuItem("&Resumen por Fichero (Tamaño y Tiempo)", null, (s, e) => SetLogLevel(AppLogLevel.Summary));
+            menuLogSummary = new ToolStripMenuItem("&Resumen por Fichero", null, (s, e) => SetLogLevel(AppLogLevel.Summary));
             menuLogWarnings = new ToolStripMenuItem("&Advertencias y Errores", null, (s, e) => SetLogLevel(AppLogLevel.WarningsAndErrors));
             menuLogErrors = new ToolStripMenuItem("Solo &Errores", null, (s, e) => SetLogLevel(AppLogLevel.ErrorsOnly));
             menuLogLevel.DropDownItems.AddRange(new ToolStripItem[] { menuLogVerbose, menuLogSummary, menuLogWarnings, menuLogErrors });
 
             menuOptions.DropDownItems.AddRange(new ToolStripItem[] { itemSettings, new ToolStripSeparator(), menuTheme, menuLogLevel });
 
-            // Menú Herramientas
             var menuTools = new ToolStripMenuItem("&Herramientas");
             itemMenuPause = new ToolStripMenuItem("⏸ &Pausar / Reanudar Proceso", null, (s, e) => TogglePause()) { Enabled = false, ShortcutKeys = Keys.F5 };
-            var itemClearLog = new ToolStripMenuItem("&Limpiar Registro de Logs", null, (s, e) => txtLog.Clear()) { ShortcutKeys = Keys.Control | Keys.L };
-            var itemOpenSource = new ToolStripMenuItem("Abrir Carpeta de &Origen en Explorador", null, (s, e) => OpenFolderInExplorer(txtSource.Text));
-            var itemOpenDest = new ToolStripMenuItem("Abrir Carpeta de &Destino en Explorador", null, (s, e) => OpenFolderInExplorer(txtDest.Text));
+            var itemClearLog = new ToolStripMenuItem("&Limpiar Registro", null, (s, e) => txtLog.Clear()) { ShortcutKeys = Keys.Control | Keys.L };
+            var itemOpenSource = new ToolStripMenuItem("Abrir Carpeta &Origen", null, (s, e) => OpenFolderInExplorer(txtSource.Text));
+            var itemOpenDest = new ToolStripMenuItem("Abrir Carpeta &Destino", null, (s, e) => OpenFolderInExplorer(txtDest.Text));
             menuTools.DropDownItems.AddRange(new ToolStripItem[] { itemMenuPause, new ToolStripSeparator(), itemClearLog, new ToolStripSeparator(), itemOpenSource, itemOpenDest });
 
-            // Menú Ayuda
             var menuHelp = new ToolStripMenuItem("A&yuda");
             var itemAbout = new ToolStripMenuItem("&Acerca de Descomprimir...", null, (s, e) => ShowAboutDialog());
             menuHelp.DropDownItems.Add(itemAbout);
@@ -139,7 +164,71 @@ namespace DescomprimirUI
             menuStripMain.Items.AddRange(new ToolStripItem[] { menuFile, menuOptions, menuTools, menuHelp });
             MainMenuStrip = menuStripMain;
 
-            // --- TABLA DE CONFIGURACIÓN SUPERIOR ---
+            // --- 2. HERO STATUS BAR ---
+            pnlHeroCard = new Panel
+            {
+                Dock = DockStyle.Top,
+                Height = 46,
+                Padding = new Padding(20, 8, 20, 8)
+            };
+
+            lblHeroStatusDot = new Label
+            {
+                Text = "●",
+                AutoSize = true,
+                Font = new Font("Segoe UI", 12F, FontStyle.Bold),
+                ForeColor = Color.FromArgb(34, 197, 94),
+                Dock = DockStyle.Left,
+                TextAlign = ContentAlignment.MiddleLeft,
+                Margin = new Padding(0)
+            };
+
+            lblHeroStatusText = new Label
+            {
+                Text = "Listo para iniciar",
+                AutoSize = false,
+                AutoEllipsis = true,
+                Font = new Font("Segoe UI", 9.5F, FontStyle.Bold),
+                Dock = DockStyle.Fill,
+                TextAlign = ContentAlignment.MiddleLeft,
+                Padding = new Padding(6, 0, 0, 0)
+            };
+
+            pnlHeroBadges = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Right,
+                AutoSize = true,
+                FlowDirection = FlowDirection.LeftToRight,
+                WrapContents = false,
+                Padding = new Padding(0)
+            };
+
+            pnlHeroBadges.Controls.Add(CreateBadgePill("⚡ Multi-Core"));
+            pnlHeroBadges.Controls.Add(CreateBadgePill("📦 Multi-Volumen"));
+            pnlHeroBadges.Controls.Add(CreateBadgePill("📂 Auto-Done"));
+
+            pnlHeroCard.Controls.Add(lblHeroStatusText);
+            pnlHeroCard.Controls.Add(lblHeroStatusDot);
+            pnlHeroCard.Controls.Add(pnlHeroBadges);
+
+            // --- 3. CARD CONFIGURACIÓN & RUTAS ---
+            pnlConfigOuter = new Panel
+            {
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                Padding = new Padding(16, 8, 16, 8)
+            };
+
+            cardConfig = new FluentCardPanel
+            {
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                BorderRadius = 8,
+                Padding = new Padding(14, 12, 14, 12)
+            };
+
             tblConfig = new TableLayoutPanel
             {
                 Dock = DockStyle.Top,
@@ -147,77 +236,84 @@ namespace DescomprimirUI
                 AutoSizeMode = AutoSizeMode.GrowAndShrink,
                 ColumnCount = 3,
                 RowCount = 4,
-                Padding = new Padding(15)
+                Margin = new Padding(0)
             };
-
             tblConfig.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
-            tblConfig.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            tblConfig.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            tblConfig.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 115F));
+            tblConfig.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 125F));
 
-            tblConfig.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            tblConfig.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            tblConfig.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            tblConfig.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-
-            // Fila 1: Origen
             lblSource = new Label
             {
-                Text = "Directorio Origen (búsqueda recursiva):",
+                Text = "📁 Carpeta Origen (escaneo recursivo):",
                 Dock = DockStyle.Fill,
                 AutoSize = true,
-                Margin = new Padding(0, 0, 0, 5)
+                Font = new Font("Segoe UI", 9F, FontStyle.Bold),
+                Margin = new Padding(0, 0, 0, 4)
             };
 
             txtSource = new TextBox
             {
                 Dock = DockStyle.Fill,
                 BorderStyle = BorderStyle.FixedSingle,
-                Margin = new Padding(0, 0, 10, 10)
+                Font = new Font("Segoe UI", 9.5F),
+                Margin = new Padding(0, 0, 8, 10),
+                AllowDrop = true
+            };
+            txtSource.DragEnter += (s, e) => { if (e.Data.GetDataPresent(DataFormats.FileDrop)) e.Effect = DragDropEffects.Copy; };
+            txtSource.DragDrop += (s, e) => {
+                if (e.Data.GetData(DataFormats.FileDrop) is string[] files && files.Length > 0)
+                {
+                    txtSource.Text = Directory.Exists(files[0]) ? files[0] : Path.GetDirectoryName(files[0]);
+                }
             };
 
-            btnBrowseSource = CreateFlatButton("Examinar...", Point.Empty, 110, 25);
+            btnBrowseSource = CreateFluentButton("Examinar...", 110, 30);
             btnBrowseSource.Dock = DockStyle.Fill;
-            btnBrowseSource.Margin = new Padding(0, 0, 10, 10);
+            btnBrowseSource.Margin = new Padding(0, 0, 8, 10);
             btnBrowseSource.Click += (s, e) => BrowseFolder(txtSource);
 
-            btnOpenSettings = CreateFlatButton("⚙ Ajustes", Point.Empty, 100, 25);
+            btnOpenSettings = CreateFluentButton("⚙ Preferencias", 120, 30);
             btnOpenSettings.Dock = DockStyle.Fill;
             btnOpenSettings.Margin = new Padding(0, 0, 0, 10);
             btnOpenSettings.Click += (s, e) => OpenSettingsDialog();
 
-            tblConfig.Controls.Add(lblSource, 0, 0);
-            tblConfig.SetColumnSpan(lblSource, 3);
-            tblConfig.Controls.Add(txtSource, 0, 1);
-            tblConfig.Controls.Add(btnBrowseSource, 1, 1);
-            tblConfig.Controls.Add(btnOpenSettings, 2, 1);
-
-            // Fila 2: Destino y Buffer
             lblDest = new Label
             {
-                Text = "Directorio Destino (extracción):",
+                Text = "📥 Carpeta Destino (extracción):",
                 Dock = DockStyle.Fill,
                 AutoSize = true,
-                Margin = new Padding(0, 5, 0, 5)
+                Font = new Font("Segoe UI", 9F, FontStyle.Bold),
+                Margin = new Padding(0, 0, 0, 4)
             };
 
             lblBuffer = new Label
             {
-                Text = "Buffer (MB):",
+                Text = "Margen Libre (MB):",
                 Dock = DockStyle.Fill,
                 AutoSize = true,
-                Margin = new Padding(0, 5, 0, 5)
+                Font = new Font("Segoe UI", 9F, FontStyle.Bold),
+                Margin = new Padding(0, 0, 0, 4)
             };
 
             txtDest = new TextBox
             {
                 Dock = DockStyle.Fill,
                 BorderStyle = BorderStyle.FixedSingle,
-                Margin = new Padding(0, 0, 10, 0)
+                Font = new Font("Segoe UI", 9.5F),
+                Margin = new Padding(0, 0, 8, 0),
+                AllowDrop = true
+            };
+            txtDest.DragEnter += (s, e) => { if (e.Data.GetDataPresent(DataFormats.FileDrop)) e.Effect = DragDropEffects.Copy; };
+            txtDest.DragDrop += (s, e) => {
+                if (e.Data.GetData(DataFormats.FileDrop) is string[] files && files.Length > 0)
+                {
+                    txtDest.Text = Directory.Exists(files[0]) ? files[0] : Path.GetDirectoryName(files[0]);
+                }
             };
 
-            btnBrowseDest = CreateFlatButton("Examinar...", Point.Empty, 110, 25);
+            btnBrowseDest = CreateFluentButton("Examinar...", 110, 30);
             btnBrowseDest.Dock = DockStyle.Fill;
-            btnBrowseDest.Margin = new Padding(0, 0, 10, 0);
+            btnBrowseDest.Margin = new Padding(0, 0, 8, 0);
             btnBrowseDest.Click += (s, e) => BrowseFolder(txtDest);
 
             numBuffer = new NumericUpDown
@@ -227,9 +323,15 @@ namespace DescomprimirUI
                 Maximum = 10000,
                 Value = 50,
                 BorderStyle = BorderStyle.FixedSingle,
-                Margin = new Padding(0, 0, 0, 0),
-                Width = 100
+                Font = new Font("Segoe UI", 9.5F),
+                Margin = new Padding(0)
             };
+
+            tblConfig.Controls.Add(lblSource, 0, 0);
+            tblConfig.SetColumnSpan(lblSource, 3);
+            tblConfig.Controls.Add(txtSource, 0, 1);
+            tblConfig.Controls.Add(btnBrowseSource, 1, 1);
+            tblConfig.Controls.Add(btnOpenSettings, 2, 1);
 
             tblConfig.Controls.Add(lblDest, 0, 2);
             tblConfig.SetColumnSpan(lblDest, 2);
@@ -239,57 +341,76 @@ namespace DescomprimirUI
             tblConfig.Controls.Add(btnBrowseDest, 1, 3);
             tblConfig.Controls.Add(numBuffer, 2, 3);
 
-            // --- PANEL INFERIOR ---
-            tblBottom = new TableLayoutPanel
+            cardConfig.Controls.Add(tblConfig);
+            pnlConfigOuter.Controls.Add(cardConfig);
+
+            // --- 4. PANEL INFERIOR (Progreso y Acciones) ---
+            pnlBottomActions = new Panel
             {
                 Dock = DockStyle.Bottom,
                 AutoSize = true,
                 AutoSizeMode = AutoSizeMode.GrowAndShrink,
-                ColumnCount = 2,
-                RowCount = 2,
-                Padding = new Padding(15)
-            };
-            tblBottom.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
-            tblBottom.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            tblBottom.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            tblBottom.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-
-            lblProgress = new Label
-            {
-                Text = "Listo para iniciar",
-                Dock = DockStyle.Fill,
-                AutoSize = true,
-                Margin = new Padding(0, 0, 0, 5)
+                Padding = new Padding(16, 8, 16, 16)
             };
 
-            TableLayoutPanel tblProgressStack = new TableLayoutPanel
+            cardProgress = new FluentCardPanel
             {
-                Dock = DockStyle.Fill,
-                ColumnCount = 2,
-                RowCount = 2,
-                Margin = new Padding(0, 0, 15, 0),
+                Dock = DockStyle.Top,
                 AutoSize = true,
-                AutoSizeMode = AutoSizeMode.GrowAndShrink
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                BorderRadius = 8,
+                Padding = new Padding(14, 10, 14, 12),
+                Margin = new Padding(0, 0, 0, 10)
             };
-            tblProgressStack.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            tblProgressStack.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
-            tblProgressStack.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            tblProgressStack.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+            tblProgress = new TableLayoutPanel
+            {
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                ColumnCount = 3,
+                RowCount = 3,
+                Margin = new Padding(0)
+            };
+            tblProgress.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 70F));
+            tblProgress.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+            tblProgress.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 70F));
+
+            lblProgressStatus = new Label
+            {
+                Text = "Esperando inicio de operación...",
+                Dock = DockStyle.Fill,
+                AutoSize = false,
+                AutoEllipsis = true,
+                Font = new Font("Segoe UI", 9F, FontStyle.Regular),
+                Margin = new Padding(0, 0, 0, 6)
+            };
+
+            lblOverallPercentBadge = new Label
+            {
+                Text = "0%",
+                AutoSize = true,
+                Font = new Font("Segoe UI", 9.5F, FontStyle.Bold),
+                Dock = DockStyle.Right,
+                TextAlign = ContentAlignment.MiddleRight,
+                Margin = new Padding(0, 0, 0, 6)
+            };
 
             lblCurrentBar = new Label
             {
-                Text = "Actual:",
+                Text = "Archivo:",
                 AutoSize = true,
                 Dock = DockStyle.Fill,
                 TextAlign = ContentAlignment.MiddleLeft,
-                Margin = new Padding(0, 0, 5, 5)
+                Margin = new Padding(0, 0, 8, 6)
             };
             progressBarCurrent = new FlatProgressBar
             {
                 Dock = DockStyle.Fill,
                 Height = 10,
-                ProgressColor = Color.FromArgb(0, 188, 212),
-                Margin = new Padding(0, 0, 0, 5)
+                BorderRadius = 4,
+                ProgressColor = Color.FromArgb(2, 132, 199),
+                Margin = new Padding(0, 0, 0, 6)
             };
 
             lblOverallBar = new Label
@@ -298,59 +419,125 @@ namespace DescomprimirUI
                 AutoSize = true,
                 Dock = DockStyle.Fill,
                 TextAlign = ContentAlignment.MiddleLeft,
-                Margin = new Padding(0, 0, 5, 0)
+                Margin = new Padding(0, 0, 8, 0)
             };
             progressBarOverall = new FlatProgressBar
             {
                 Dock = DockStyle.Fill,
                 Height = 10,
+                BorderRadius = 4,
                 ProgressColor = Color.FromArgb(0, 168, 150),
                 Margin = new Padding(0)
             };
 
-            tblProgressStack.Controls.Add(lblCurrentBar, 0, 0);
-            tblProgressStack.Controls.Add(progressBarCurrent, 1, 0);
-            tblProgressStack.Controls.Add(lblOverallBar, 0, 1);
-            tblProgressStack.Controls.Add(progressBarOverall, 1, 1);
+            tblProgress.Controls.Add(lblProgressStatus, 0, 0);
+            tblProgress.SetColumnSpan(lblProgressStatus, 2);
+            tblProgress.Controls.Add(lblOverallPercentBadge, 2, 0);
 
-            // Contenedor de botones de acción (Pausa y Acción Principal)
-            FlowLayoutPanel pnlActionButtons = new FlowLayoutPanel
+            tblProgress.Controls.Add(lblCurrentBar, 0, 1);
+            tblProgress.Controls.Add(progressBarCurrent, 1, 1);
+            tblProgress.SetColumnSpan(progressBarCurrent, 2);
+
+            tblProgress.Controls.Add(lblOverallBar, 0, 2);
+            tblProgress.Controls.Add(progressBarOverall, 1, 2);
+            tblProgress.SetColumnSpan(progressBarOverall, 2);
+
+            cardProgress.Controls.Add(tblProgress);
+
+            pnlActionButtons = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                FlowDirection = FlowDirection.RightToLeft,
+                WrapContents = false,
+                Margin = new Padding(0),
+                Padding = new Padding(0, 10, 0, 0)
+            };
+
+            btnAction = CreateFluentButton("Iniciar Descompresión", 200, 42);
+            btnAction.Font = new Font("Segoe UI", 10F, FontStyle.Bold);
+            btnAction.Click += BtnAction_Click;
+            btnAction.Margin = new Padding(8, 0, 0, 0);
+
+            btnPause = CreateFluentButton("⏸ Pausar", 120, 42);
+            btnPause.Font = new Font("Segoe UI", 9.5F, FontStyle.Bold);
+            btnPause.Visible = false;
+            btnPause.Margin = new Padding(0);
+            btnPause.Click += (s, e) => TogglePause();
+
+            pnlActionButtons.Controls.Add(btnAction);
+            pnlActionButtons.Controls.Add(btnPause);
+
+            pnlBottomActions.Controls.Add(pnlActionButtons);
+            pnlBottomActions.Controls.Add(cardProgress);
+
+            // --- 5. TARJETA CENTRAL DE TERMINAL / REGISTRO ---
+            pnlLogOuter = new Panel
             {
                 Dock = DockStyle.Fill,
+                Padding = new Padding(16, 4, 16, 4)
+            };
+
+            cardLog = new FluentCardPanel
+            {
+                Dock = DockStyle.Fill,
+                BorderRadius = 8,
+                Padding = new Padding(1)
+            };
+
+            pnlLogToolbar = new Panel
+            {
+                Dock = DockStyle.Top,
+                Height = 34,
+                Padding = new Padding(10, 4, 10, 4)
+            };
+
+            Label lblLogTitle = new Label
+            {
+                Text = "📟 Registro y Diagnóstico en Tiempo Real",
                 AutoSize = true,
-                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                Font = new Font("Segoe UI", 8.5F, FontStyle.Bold),
+                Dock = DockStyle.Left,
+                TextAlign = ContentAlignment.MiddleLeft
+            };
+
+            FlowLayoutPanel pnlLogActions = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Right,
+                AutoSize = true,
                 FlowDirection = FlowDirection.LeftToRight,
                 WrapContents = false,
                 Margin = new Padding(0)
             };
 
-            btnPause = CreateFlatButton("⏸ Pausar", Point.Empty, 110, 40);
-            btnPause.Font = new Font("Segoe UI", 9.5F, FontStyle.Bold);
-            btnPause.BackColor = Color.FromArgb(255, 152, 0);
-            btnPause.ForeColor = Color.White;
-            btnPause.Visible = false;
-            btnPause.Margin = new Padding(0, 0, 8, 0);
-            btnPause.Click += (s, e) => TogglePause();
-
-            btnAction = CreateFlatButton("Iniciar Descompresión", Point.Empty, 190, 40);
-            btnAction.Font = new Font("Segoe UI", 9.5F, FontStyle.Bold);
-            btnAction.Click += BtnAction_Click;
-            btnAction.Margin = new Padding(0);
-
-            pnlActionButtons.Controls.Add(btnPause);
-            pnlActionButtons.Controls.Add(btnAction);
-
-            tblBottom.Controls.Add(lblProgress, 0, 0);
-            tblBottom.SetColumnSpan(lblProgress, 2);
-            tblBottom.Controls.Add(tblProgressStack, 0, 1);
-            tblBottom.Controls.Add(pnlActionButtons, 1, 1);
-
-            // --- PANEL CENTRAL LOGS ---
-            pnlCenter = new Panel
+            chkLogAutoScroll = new CheckBox
             {
-                Dock = DockStyle.Fill,
-                Padding = new Padding(15)
+                Text = "Auto-scroll",
+                Checked = true,
+                AutoSize = true,
+                Font = new Font("Segoe UI", 8.5F),
+                Dock = DockStyle.Right,
+                Margin = new Padding(0, 4, 10, 0),
+                Cursor = Cursors.Hand
             };
+            chkLogAutoScroll.CheckedChanged += (s, e) => SettingsManager.Current.AutoScrollLogs = chkLogAutoScroll.Checked;
+
+            btnLogCopy = CreateToolButton("📋 Copiar", (s, e) => {
+                if (!string.IsNullOrEmpty(txtLog.Text))
+                {
+                    Clipboard.SetText(txtLog.Text);
+                    LogToConsole("  [SISTEMA] Registro copiado al portapapeles.", LogLevel.Info);
+                }
+            });
+
+            btnLogClear = CreateToolButton("🧹 Limpiar", (s, e) => txtLog.Clear());
+
+            pnlLogActions.Controls.Add(chkLogAutoScroll);
+            pnlLogActions.Controls.Add(btnLogCopy);
+            pnlLogActions.Controls.Add(btnLogClear);
+
+            pnlLogToolbar.Controls.Add(pnlLogActions);
+            pnlLogToolbar.Controls.Add(lblLogTitle);
 
             txtLog = new RichTextBox
             {
@@ -359,31 +546,169 @@ namespace DescomprimirUI
                 BorderStyle = BorderStyle.None,
                 ReadOnly = true
             };
-            pnlCenter.Controls.Add(txtLog);
 
-            // Orden de inserción en controles
-            Controls.AddRange(new Control[] { pnlCenter, tblConfig, tblBottom, menuStripMain });
+            cardLog.Controls.Add(txtLog);
+            cardLog.Controls.Add(pnlLogToolbar);
+
+            pnlLogOuter.Controls.Add(cardLog);
+
+            // Orden jerárquico de controles
+            Controls.AddRange(new Control[] { pnlLogOuter, pnlBottomActions, pnlConfigOuter, pnlHeroCard, menuStripMain });
         }
 
-        private Button CreateFlatButton(string text, Point location, int width, int height)
+        private Control CreateBadgePill(string text)
+        {
+            var lbl = new Label
+            {
+                Text = text,
+                AutoSize = true,
+                Font = new Font("Segoe UI", 8F, FontStyle.Bold),
+                Padding = new Padding(8, 3, 8, 3),
+                Margin = new Padding(4, 0, 0, 0)
+            };
+            return lbl;
+        }
+
+        private Button CreateFluentButton(string text, int width, int height)
         {
             Button btn = new Button
             {
                 Text = text,
-                Location = location,
                 Size = new Size(width, height),
                 FlatStyle = FlatStyle.Flat,
                 Cursor = Cursors.Hand,
-                AutoSize = true,
-                AutoSizeMode = AutoSizeMode.GrowAndShrink,
-                Padding = new Padding(15, 5, 15, 5)
+                Font = new Font("Segoe UI", 9F, FontStyle.Regular)
             };
             btn.FlatAppearance.BorderSize = 0;
-
-            btn.MouseEnter += (s, e) => btn.BackColor = LightenColor(btn.BackColor, 0.15f);
+            btn.MouseEnter += (s, e) => btn.BackColor = ThemeManager.DarkTheme.AccentHover;
             btn.MouseLeave += (s, e) => RefreshButtonTheme(btn);
-
             return btn;
+        }
+
+        private Button CreateToolButton(string text, EventHandler onClick)
+        {
+            Button btn = new Button
+            {
+                Text = text,
+                AutoSize = true,
+                FlatStyle = FlatStyle.Flat,
+                Cursor = Cursors.Hand,
+                Font = new Font("Segoe UI", 8F),
+                Margin = new Padding(4, 0, 0, 0),
+                Padding = new Padding(6, 2, 6, 2)
+            };
+            btn.FlatAppearance.BorderSize = 0;
+            btn.Click += onClick;
+            return btn;
+        }
+
+        private void MainForm_DragEnter(object sender, DragEventArgs e)
+        {
+            if (e.Data.GetDataPresent(DataFormats.FileDrop))
+            {
+                e.Effect = DragDropEffects.Copy;
+            }
+        }
+
+        private void MainForm_DragDrop(object sender, DragEventArgs e)
+        {
+            if (e.Data.GetData(DataFormats.FileDrop) is string[] files && files.Length > 0)
+            {
+                string dropped = files[0];
+                if (Directory.Exists(dropped))
+                {
+                    txtSource.Text = dropped;
+                }
+                else if (File.Exists(dropped))
+                {
+                    txtSource.Text = Path.GetDirectoryName(dropped);
+                }
+            }
+        }
+
+        private void ApplyCurrentTheme()
+        {
+            var colors = ThemeManager.GetColors(SettingsManager.Current.Theme);
+            var isDark = SettingsManager.GetEffectiveTheme(SettingsManager.Current.Theme) == AppTheme.Dark;
+
+            ThemeManager.ApplyImmersiveDarkMode(Handle, isDark);
+
+            // Ventana Principal y Menú
+            BackColor = colors.FormBackground;
+            ForeColor = colors.TextPrimary;
+
+            menuStripMain.Renderer = ThemeManager.CreateMenuRenderer(colors);
+            menuStripMain.BackColor = colors.MenuBackground;
+            menuStripMain.ForeColor = colors.MenuText;
+
+            // Hero Card
+            pnlHeroCard.BackColor = colors.PanelBackground;
+            lblHeroStatusText.ForeColor = colors.TextPrimary;
+
+            foreach (Control badge in pnlHeroBadges.Controls)
+            {
+                badge.BackColor = colors.BadgeBackground;
+                badge.ForeColor = colors.BadgeText;
+            }
+
+            // Card Configuración
+            pnlConfigOuter.BackColor = colors.FormBackground;
+            cardConfig.CardBackColor = colors.CardBackground;
+            cardConfig.BorderColor = colors.CardBorder;
+            tblConfig.BackColor = colors.CardBackground;
+
+            lblSource.ForeColor = colors.TextPrimary;
+            lblDest.ForeColor = colors.TextPrimary;
+            lblBuffer.ForeColor = colors.TextPrimary;
+
+            txtSource.BackColor = colors.ControlBackground;
+            txtSource.ForeColor = colors.TextPrimary;
+            txtDest.BackColor = colors.ControlBackground;
+            txtDest.ForeColor = colors.TextPrimary;
+            numBuffer.BackColor = colors.ControlBackground;
+            numBuffer.ForeColor = colors.TextPrimary;
+
+            // Card Progreso
+            pnlBottomActions.BackColor = colors.FormBackground;
+            cardProgress.CardBackColor = colors.CardBackground;
+            cardProgress.BorderColor = colors.CardBorder;
+
+            lblProgressStatus.ForeColor = colors.TextSecondary;
+            lblOverallPercentBadge.ForeColor = colors.AccentPrimary;
+            lblCurrentBar.ForeColor = colors.TextMuted;
+            lblOverallBar.ForeColor = colors.TextMuted;
+
+            progressBarCurrent.BackColor = colors.ControlBackground;
+            progressBarCurrent.BorderColor = colors.CardBorder;
+            progressBarCurrent.ProgressColor = colors.AccentSecondary;
+
+            progressBarOverall.BackColor = colors.ControlBackground;
+            progressBarOverall.BorderColor = colors.CardBorder;
+            progressBarOverall.ProgressColor = colors.AccentPrimary;
+
+            // Card Terminal
+            pnlLogOuter.BackColor = colors.FormBackground;
+            cardLog.CardBackColor = colors.LogBackground;
+            cardLog.BorderColor = colors.CardBorder;
+            pnlLogToolbar.BackColor = colors.CardBackground;
+
+            txtLog.BackColor = colors.LogBackground;
+            txtLog.ForeColor = colors.LogText;
+
+            chkLogAutoScroll.ForeColor = colors.TextSecondary;
+            btnLogCopy.BackColor = colors.ButtonDefaultBack;
+            btnLogCopy.ForeColor = colors.ButtonDefaultFore;
+            btnLogClear.BackColor = colors.ButtonDefaultBack;
+            btnLogClear.ForeColor = colors.ButtonDefaultFore;
+
+            // Botones
+            RefreshButtonTheme(btnBrowseSource);
+            RefreshButtonTheme(btnBrowseDest);
+            RefreshButtonTheme(btnOpenSettings);
+            RefreshButtonTheme(btnPause);
+            RefreshButtonTheme(btnAction);
+
+            Invalidate(true);
         }
 
         private void RefreshButtonTheme(Button btn)
@@ -391,12 +716,12 @@ namespace DescomprimirUI
             var colors = ThemeManager.GetColors(SettingsManager.Current.Theme);
             if (btn == btnAction)
             {
-                btn.BackColor = _isProcessing ? Color.FromArgb(244, 67, 54) : colors.AccentPrimary;
+                btn.BackColor = _isProcessing ? Color.FromArgb(239, 68, 68) : colors.AccentPrimary;
                 btn.ForeColor = Color.White;
             }
             else if (btn == btnPause)
             {
-                btn.BackColor = _engine.IsPaused ? Color.FromArgb(76, 175, 80) : Color.FromArgb(255, 152, 0);
+                btn.BackColor = _engine.IsPaused ? Color.FromArgb(34, 197, 94) : Color.FromArgb(245, 158, 11);
                 btn.ForeColor = Color.White;
             }
             else
@@ -404,60 +729,6 @@ namespace DescomprimirUI
                 btn.BackColor = colors.ButtonDefaultBack;
                 btn.ForeColor = colors.ButtonDefaultFore;
             }
-        }
-
-        private static Color LightenColor(Color color, float fraction)
-        {
-            int r = Math.Min(255, (int)(color.R + (255 - color.R) * fraction));
-            int g = Math.Min(255, (int)(color.G + (255 - color.G) * fraction));
-            int b = Math.Min(255, (int)(color.B + (255 - color.B) * fraction));
-            return Color.FromArgb(color.A, r, g, b);
-        }
-
-        private void LoadAppSettings()
-        {
-            var settings = SettingsManager.Current;
-
-            numBuffer.Value = Math.Clamp(settings.DefaultBufferMB, (int)numBuffer.Minimum, (int)numBuffer.Maximum);
-            _engine.ConfiguredLogLevel = settings.LogLevel;
-            _engine.Passwords = settings.Passwords;
-
-            if (settings.RememberLastFolders)
-            {
-                if (!string.IsNullOrEmpty(settings.LastSourceDir) && Directory.Exists(settings.LastSourceDir))
-                {
-                    txtSource.Text = settings.LastSourceDir;
-                }
-                else
-                {
-                    txtSource.Text = AppDomain.CurrentDomain.BaseDirectory;
-                }
-
-                if (!string.IsNullOrEmpty(settings.LastDestDir))
-                {
-                    txtDest.Text = settings.LastDestDir;
-                }
-            }
-            else
-            {
-                txtSource.Text = AppDomain.CurrentDomain.BaseDirectory;
-            }
-
-            UpdateMenuChecks();
-        }
-
-        private void UpdateMenuChecks()
-        {
-            var settings = SettingsManager.Current;
-
-            menuThemeDark.Checked = settings.Theme == AppTheme.Dark;
-            menuThemeLight.Checked = settings.Theme == AppTheme.Light;
-            menuThemeSystem.Checked = settings.Theme == AppTheme.System;
-
-            menuLogVerbose.Checked = settings.LogLevel == AppLogLevel.Verbose;
-            menuLogSummary.Checked = settings.LogLevel == AppLogLevel.Summary;
-            menuLogWarnings.Checked = settings.LogLevel == AppLogLevel.WarningsAndErrors;
-            menuLogErrors.Checked = settings.LogLevel == AppLogLevel.ErrorsOnly;
         }
 
         private void SetTheme(AppTheme theme)
@@ -471,66 +742,61 @@ namespace DescomprimirUI
         private void SetLogLevel(AppLogLevel level)
         {
             SettingsManager.Current.LogLevel = level;
-            _engine.ConfiguredLogLevel = level;
             SettingsManager.SaveSettings();
+            _engine.ConfiguredLogLevel = level;
             UpdateMenuChecks();
-            LogToConsole($"[Ajuste] Nivel de log cambiado a: {level}", LogLevel.Info);
+            LogToConsole($"  [CONFIG] Nivel de log actualizado a: {level}", LogLevel.Info);
         }
 
-        private void ApplyCurrentTheme()
+        private void UpdateMenuChecks()
         {
-            var colors = ThemeManager.GetColors(SettingsManager.Current.Theme);
+            var theme = SettingsManager.Current.Theme;
+            menuThemeDark.Checked = theme == AppTheme.Dark;
+            menuThemeLight.Checked = theme == AppTheme.Light;
+            menuThemeSystem.Checked = theme == AppTheme.System;
 
-            BackColor = colors.FormBackground;
-            ForeColor = colors.TextPrimary;
+            var logLevel = SettingsManager.Current.LogLevel;
+            menuLogVerbose.Checked = logLevel == AppLogLevel.Verbose;
+            menuLogSummary.Checked = logLevel == AppLogLevel.Summary;
+            menuLogWarnings.Checked = logLevel == AppLogLevel.WarningsAndErrors;
+            menuLogErrors.Checked = logLevel == AppLogLevel.ErrorsOnly;
+        }
 
-            // Menús
-            menuStripMain.BackColor = colors.MenuBackground;
-            menuStripMain.ForeColor = colors.MenuText;
-            menuStripMain.Renderer = ThemeManager.CreateMenuRenderer(colors);
+        private void UpdateProgress(int processed, int total)
+        {
+            if (InvokeRequired)
+            {
+                BeginInvoke(new Action(() => UpdateProgress(processed, total)));
+                return;
+            }
 
-            // Paneles
-            tblConfig.BackColor = colors.PanelBackground;
-            tblBottom.BackColor = colors.PanelBackground;
-            pnlCenter.BackColor = colors.FormBackground;
+            progressBarOverall.Maximum = total > 0 ? total : 1;
+            progressBarOverall.Value = processed;
 
-            // Etiquetas
-            lblSource.ForeColor = colors.TextSecondary;
-            lblDest.ForeColor = colors.TextSecondary;
-            lblBuffer.ForeColor = colors.TextSecondary;
-            lblProgress.ForeColor = colors.TextSecondary;
-            lblCurrentBar.ForeColor = colors.TextMuted;
-            lblOverallBar.ForeColor = colors.TextMuted;
+            int pct = total > 0 ? (int)((processed * 100.0) / total) : 0;
+            lblOverallPercentBadge.Text = $"{pct}%";
+            lblProgressStatus.Text = $"Archivos procesados: {processed} de {total}";
+        }
 
-            // Cajas de texto y campos
-            txtSource.BackColor = colors.ControlBackground;
-            txtSource.ForeColor = colors.TextPrimary;
+        private void UpdateProgressDetailed(DecompressionProgressInfo info)
+        {
+            if (InvokeRequired)
+            {
+                BeginInvoke(new Action(() => UpdateProgressDetailed(info)));
+                return;
+            }
 
-            txtDest.BackColor = colors.ControlBackground;
-            txtDest.ForeColor = colors.TextPrimary;
+            progressBarCurrent.Maximum = 100;
+            progressBarCurrent.Value = (int)Math.Clamp(info.CurrentArchivePercentage, 0, 100);
 
-            numBuffer.BackColor = colors.ControlBackground;
-            numBuffer.ForeColor = colors.TextPrimary;
+            progressBarOverall.Maximum = 100;
+            progressBarOverall.Value = (int)Math.Clamp(info.OverallPercentage, 0, 100);
+            lblOverallPercentBadge.Text = $"{info.OverallPercentage:0.0}%";
 
-            // Logs
-            txtLog.BackColor = colors.LogBackground;
-            txtLog.ForeColor = colors.LogText;
-
-            // Barras de progreso
-            progressBarCurrent.BackColor = colors.ControlBackground;
-            progressBarCurrent.ProgressColor = colors.AccentSecondary;
-
-            progressBarOverall.BackColor = colors.ControlBackground;
-            progressBarOverall.ProgressColor = colors.AccentPrimary;
-
-            // Botones
-            RefreshButtonTheme(btnBrowseSource);
-            RefreshButtonTheme(btnBrowseDest);
-            RefreshButtonTheme(btnOpenSettings);
-            RefreshButtonTheme(btnPause);
-            RefreshButtonTheme(btnAction);
-
-            Invalidate(true);
+            if (!string.IsNullOrEmpty(info.CurrentArchiveName))
+            {
+                lblProgressStatus.Text = $"Extrayendo: {info.CurrentArchiveName} ({info.CurrentArchivePercentage:0.0}%)";
+            }
         }
 
         private void TogglePause()
@@ -558,15 +824,18 @@ namespace DescomprimirUI
             if (isPaused)
             {
                 btnPause.Text = "▶ Reanudar";
-                btnPause.BackColor = Color.FromArgb(76, 175, 80); // Verde
+                btnPause.BackColor = Color.FromArgb(34, 197, 94);
                 itemMenuPause.Text = "▶ &Reanudar Proceso";
-                lblProgress.Text = "⏸ [PAUSADO] Proceso en espera. Puedes liberar espacio en disco antes de reanudar.";
+                lblHeroStatusDot.ForeColor = Color.FromArgb(245, 158, 11);
+                lblHeroStatusText.Text = "Pausado (libera espacio en disco o reanuda)";
             }
             else
             {
                 btnPause.Text = "⏸ Pausar";
-                btnPause.BackColor = Color.FromArgb(255, 152, 0); // Ámbar/Naranja
+                btnPause.BackColor = Color.FromArgb(245, 158, 11);
                 itemMenuPause.Text = "⏸ &Pausar Proceso";
+                lblHeroStatusDot.ForeColor = Color.FromArgb(2, 132, 199);
+                lblHeroStatusText.Text = "Descomprimiendo en paralelo...";
             }
         }
 
@@ -587,10 +856,9 @@ namespace DescomprimirUI
         {
             MessageBox.Show(
                 this,
-                "Descompresor Inteligente v1.0.0\n\n" +
-                "Herramienta avanzada de descompresión recursiva para Windows.\n" +
-                "Soporta multi-volumen, verificación de espacio en disco, pausa interactiva y aplanado de carpetas raíz.\n\n" +
-                "Desarrollado con .NET 10.0 y SharpCompress.",
+                "Descompresor Inteligente v1.0.0 (Fluent Design Edition)\n\n" +
+                "Herramienta avanzada de descompresión recursiva multinúcleo para Windows.\n" +
+                "Arquitectura .NET 10.0 con SharpCompress, soporte multi-volumen y seguridad anti-Zip Slip.",
                 "Acerca de Descomprimir",
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Information
@@ -655,16 +923,16 @@ namespace DescomprimirUI
                         color = txtLog.ForeColor;
                         break;
                     case LogLevel.Warning:
-                        color = Color.FromArgb(255, 193, 7); // Amarillo
+                        color = Color.FromArgb(245, 158, 11); // Ámbar Fluent
                         break;
                     case LogLevel.Error:
-                        color = Color.FromArgb(244, 67, 54); // Rojo
+                        color = Color.FromArgb(239, 68, 68);  // Rojo Fluent
                         break;
                     case LogLevel.Success:
-                        color = Color.FromArgb(0, 230, 118); // Verde
+                        color = Color.FromArgb(34, 197, 94);  // Verde Fluent
                         break;
                     case LogLevel.Header:
-                        color = Color.FromArgb(0, 188, 212); // Cyan
+                        color = Color.FromArgb(56, 189, 248); // Cyan Fluent
                         break;
                 }
 
@@ -681,41 +949,43 @@ namespace DescomprimirUI
             }
         }
 
-        private void UpdateProgress(int processed, int total)
+        private void LoadAppSettings()
         {
-            if (InvokeRequired)
+            var settings = SettingsManager.Current;
+
+            numBuffer.Value = Math.Clamp(settings.DefaultBufferMB, (int)numBuffer.Minimum, (int)numBuffer.Maximum);
+            _engine.ConfiguredLogLevel = settings.LogLevel;
+            _engine.Passwords = settings.Passwords;
+            chkLogAutoScroll.Checked = settings.AutoScrollLogs;
+
+            if (settings.RememberLastFolders)
             {
-                Invoke(new Action(() => UpdateProgress(processed, total)));
-                return;
+                if (!string.IsNullOrEmpty(settings.LastSourceDir) && Directory.Exists(settings.LastSourceDir))
+                {
+                    txtSource.Text = settings.LastSourceDir;
+                }
+                else
+                {
+                    txtSource.Text = AppDomain.CurrentDomain.BaseDirectory;
+                }
+
+                if (!string.IsNullOrEmpty(settings.LastDestDir))
+                {
+                    txtDest.Text = settings.LastDestDir;
+                }
+            }
+            else
+            {
+                txtSource.Text = AppDomain.CurrentDomain.BaseDirectory;
             }
 
-            progressBarOverall.Maximum = total;
-            progressBarOverall.Value = processed;
-            lblProgress.Text = $"Procesados: {processed} de {total} archivos comprimidos";
-        }
-
-        private void UpdateProgressDetailed(DecompressionProgressInfo info)
-        {
-            if (InvokeRequired)
-            {
-                Invoke(new Action(() => UpdateProgressDetailed(info)));
-                return;
-            }
-
-            progressBarCurrent.Maximum = 100;
-            progressBarCurrent.Value = (int)Math.Round(info.CurrentArchivePercentage);
-
-            progressBarOverall.Maximum = 100;
-            progressBarOverall.Value = (int)Math.Round(info.OverallPercentage);
-
-            lblProgress.Text = $"Archivo actual: {info.CurrentArchiveName} ({info.CurrentArchivePercentage:0}%) | Total: {info.ProcessedArchivesCount} de {info.TotalArchivesCount} ({info.OverallPercentage:0}% del tamaño total)";
+            UpdateMenuChecks();
         }
 
         private async void BtnAction_Click(object sender, EventArgs e)
         {
             if (_isProcessing)
             {
-                // Modo CANCELAR
                 if (SettingsManager.Current.ConfirmCancellation)
                 {
                     var confirm = MessageBox.Show(
@@ -723,50 +993,39 @@ namespace DescomprimirUI
                         "¿Estás seguro de que deseas cancelar la descompresión en curso?",
                         "Confirmar Cancelación",
                         MessageBoxButtons.YesNo,
-                        MessageBoxIcon.Question
-                    );
+                        MessageBoxIcon.Question);
+
                     if (confirm != DialogResult.Yes)
                     {
                         return;
                     }
                 }
 
-                if (_cts != null && !_cts.IsCancellationRequested)
-                {
-                    LogToConsole("\nCancelando proceso a petición del usuario...", LogLevel.Warning);
-                    
-                    // Si estaba en pausa, reanudar para permitir que la cancelación proceda
-                    if (_engine.IsPaused)
-                    {
-                        _engine.Resume();
-                    }
-
-                    _cts.Cancel();
-                    btnAction.Enabled = false;
-                    btnAction.Text = "Cancelando...";
-                    btnPause.Enabled = false;
-                }
+                _cts?.Cancel();
+                _engine?.Resume();
+                btnAction.Enabled = false;
+                btnAction.Text = "Cancelando...";
                 return;
             }
 
-            // Modo INICIAR
             string source = txtSource.Text.Trim();
             string dest = txtDest.Text.Trim();
             int buffer = (int)numBuffer.Value;
 
-            if (string.IsNullOrEmpty(source) || !Directory.Exists(source))
-            {
-                MessageBox.Show(this, "El directorio de origen no es válido o no existe.", "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                return;
-            }
-
             if (string.IsNullOrEmpty(dest))
             {
-                MessageBox.Show(this, "Debe especificar un directorio de destino.", "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show(this, "Por favor, especifica una carpeta de destino para descomprimir los archivos.", "Falta Carpeta de Destino", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                txtDest.Focus();
                 return;
             }
 
-            // Guardar rutas usadas si recordar está activo
+            if (!Directory.Exists(source))
+            {
+                MessageBox.Show(this, $"La carpeta de origen indicada no existe:\n{source}", "Carpeta No Encontrada", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                txtSource.Focus();
+                return;
+            }
+
             if (SettingsManager.Current.RememberLastFolders)
             {
                 SettingsManager.Current.LastSourceDir = source;
@@ -774,28 +1033,24 @@ namespace DescomprimirUI
                 SettingsManager.SaveSettings();
             }
 
-            // Cambiar estados de UI a "Procesando"
             _isProcessing = true;
-            btnAction.Text = "Cancelar";
-            btnAction.BackColor = Color.FromArgb(244, 67, 54);
+            _cts = new CancellationTokenSource();
+
+            btnAction.Text = "🛑 Detener";
+            RefreshButtonTheme(btnAction);
 
             btnPause.Visible = true;
             btnPause.Enabled = true;
             btnPause.Text = "⏸ Pausar";
-            btnPause.BackColor = Color.FromArgb(255, 152, 0);
+            btnPause.BackColor = Color.FromArgb(245, 158, 11);
             itemMenuPause.Enabled = true;
 
             txtSource.ReadOnly = true;
             txtDest.ReadOnly = true;
             numBuffer.Enabled = false;
-            txtLog.Clear();
-            progressBarCurrent.Value = 0;
-            progressBarOverall.Value = 0;
 
-            _cts = new CancellationTokenSource();
-            _engine.ConfiguredLogLevel = SettingsManager.Current.LogLevel;
-            _engine.MaxDegreeOfParallelism = SettingsManager.Current.MaxDegreeOfParallelism;
-            _engine.Passwords = SettingsManager.Current.Passwords;
+            lblHeroStatusDot.ForeColor = Color.FromArgb(2, 132, 199);
+            lblHeroStatusText.Text = "Descomprimiendo en paralelo...";
 
             bool wasCompletedWithoutCancellation = false;
 
@@ -830,6 +1085,9 @@ namespace DescomprimirUI
                 txtSource.ReadOnly = false;
                 txtDest.ReadOnly = false;
                 numBuffer.Enabled = true;
+
+                lblHeroStatusDot.ForeColor = Color.FromArgb(34, 197, 94);
+                lblHeroStatusText.Text = "Listo";
 
                 if (_cts != null)
                 {
