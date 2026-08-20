@@ -7,7 +7,7 @@ using DescomprimirUI.Models;
 namespace DescomprimirUI.Helpers
 {
     /// <summary>
-    /// Utilidades optimizadas para el análisis de jerarquía interna de archivos comprimidos y resolución de nombres de carpetas
+    /// Utilidades optimizadas para el análisis de jerarquía interna de archivos comprimidos y resolución de nombres de carpetas y archivos
     /// con cero asignaciones de memoria en hot paths mediante ReadOnlySpan.
     /// </summary>
     public static class ArchiveStructureHelper
@@ -91,6 +91,27 @@ namespace DescomprimirUI.Helpers
             {
                 counter++;
                 uniqueName = $"{preferredName}_{counter}";
+            }
+            return uniqueName;
+        }
+
+        /// <summary>
+        /// Genera un nombre de archivo único con sufijo numérico incremental en caso de colisión.
+        /// </summary>
+        public static string GetUniqueFileName(string baseDir, string preferredFileName)
+        {
+            string targetPath = Path.Combine(baseDir, preferredFileName);
+            if (!File.Exists(targetPath)) return preferredFileName;
+
+            string baseName = Path.GetFileNameWithoutExtension(preferredFileName);
+            string ext = Path.GetExtension(preferredFileName);
+
+            int counter = 1;
+            string uniqueName = $"{baseName}_{counter}{ext}";
+            while (File.Exists(Path.Combine(baseDir, uniqueName)))
+            {
+                counter++;
+                uniqueName = $"{baseName}_{counter}{ext}";
             }
             return uniqueName;
         }

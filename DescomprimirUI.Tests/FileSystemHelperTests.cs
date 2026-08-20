@@ -39,7 +39,7 @@ namespace DescomprimirUI.Tests
         }
 
         [Fact]
-        public void MoveFileSafely_WhenTargetAlreadyExists_OverwritesAtomically()
+        public void MoveFileSafely_WhenTargetAlreadyExists_OverwritesWhenRequested()
         {
             // Arrange
             string sourceFile = Path.Combine(_testBaseDir, "file_over.txt");
@@ -51,12 +51,36 @@ namespace DescomprimirUI.Tests
             File.WriteAllText(existingTargetFile, "contenido antiguo");
 
             // Act
-            FileSystemHelper.MoveFileSafely(sourceFile, targetDir);
+            FileSystemHelper.MoveFileSafely(sourceFile, targetDir, overwrite: true);
 
             // Assert
             Assert.False(File.Exists(sourceFile));
             Assert.True(File.Exists(existingTargetFile));
             Assert.Equal("nuevo contenido", File.ReadAllText(existingTargetFile));
+        }
+
+        [Fact]
+        public void MoveFileSafely_WhenTargetAlreadyExists_ResolvesCollisionSafelyByDefault()
+        {
+            // Arrange
+            string sourceFile = Path.Combine(_testBaseDir, "file_collision.txt");
+            string targetDir = Path.Combine(_testBaseDir, "dest_col");
+            Directory.CreateDirectory(targetDir);
+            string existingTargetFile = Path.Combine(targetDir, "file_collision.txt");
+
+            File.WriteAllText(sourceFile, "nuevo contenido");
+            File.WriteAllText(existingTargetFile, "contenido antiguo");
+
+            // Act
+            string newPath = FileSystemHelper.MoveFileSafely(sourceFile, targetDir, overwrite: false);
+
+            // Assert
+            Assert.False(File.Exists(sourceFile));
+            Assert.True(File.Exists(existingTargetFile));
+            Assert.Equal("contenido antiguo", File.ReadAllText(existingTargetFile));
+            Assert.True(File.Exists(newPath));
+            Assert.Equal("nuevo contenido", File.ReadAllText(newPath));
+            Assert.EndsWith("file_collision_1.txt", newPath);
         }
 
         [Fact]

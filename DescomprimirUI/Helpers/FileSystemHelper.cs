@@ -5,7 +5,7 @@ using System.Threading;
 namespace DescomprimirUI.Helpers
 {
     /// <summary>
-    /// Operaciones robustas y optimizadas de sistema de archivos para movimiento atómico, cross-volume y borrado seguro con reintentos.
+    /// Operaciones robustas y optimizadas de sistema de archivos para movimiento atómico, copia segura, cross-volume y borrado con reintentos.
     /// </summary>
     public static class FileSystemHelper
     {
@@ -50,9 +50,36 @@ namespace DescomprimirUI.Helpers
         }
 
         /// <summary>
-        /// Mueve un archivo a una carpeta de destino mediante llamada atómica con sobreescritura habilitada.
+        /// Mueve un directorio completo a una carpeta destino resolviendo colisiones de nombres de forma segura.
         /// </summary>
-        public static void MoveFileSafely(string sourceFilePath, string destDirectoryPath)
+        public static string MoveDirectorySafely(string sourceDir, string destParentDir)
+        {
+            if (!Directory.Exists(destParentDir))
+            {
+                Directory.CreateDirectory(destParentDir);
+            }
+
+            string folderName = Path.GetFileName(sourceDir);
+            string uniqueFolderName = ArchiveStructureHelper.GetUniqueDirectoryName(destParentDir, folderName);
+            string targetPath = Path.Combine(destParentDir, uniqueFolderName);
+
+            try
+            {
+                Directory.Move(sourceDir, targetPath);
+            }
+            catch
+            {
+                // Fallback cross-volume
+                MoveDirectoryContent(sourceDir, targetPath);
+            }
+
+            return targetPath;
+        }
+
+        /// <summary>
+        /// Mueve un archivo a una carpeta de destino resolviendo colisiones de nombres si overwrite es false, o sobreescribiendo si es true.
+        /// </summary>
+        public static string MoveFileSafely(string sourceFilePath, string destDirectoryPath, bool overwrite = false)
         {
             if (!Directory.Exists(destDirectoryPath))
             {
@@ -60,11 +87,12 @@ namespace DescomprimirUI.Helpers
             }
 
             string fileName = Path.GetFileName(sourceFilePath);
-            string destFilePath = Path.Combine(destDirectoryPath, fileName);
+            string targetFileName = overwrite ? fileName : ArchiveStructureHelper.GetUniqueFileName(destDirectoryPath, fileName);
+            string destFilePath = Path.Combine(destDirectoryPath, targetFileName);
 
             try
             {
-                File.Move(sourceFilePath, destFilePath, overwrite: true);
+                File.Move(sourceFilePath, destFilePath, overwrite: overwrite);
             }
             catch
             {
@@ -75,6 +103,24 @@ namespace DescomprimirUI.Helpers
                 }
                 File.Move(sourceFilePath, destFilePath);
             }
+
+            return destFilePath;
+        }
+
+        /// <summary>
+        /// Copia un archivo preservando metadatos hacia la carpeta de destino especificada, resolviendo colisiones si es necesario.
+        /// </summary>
+        public static void CopyFileSafely(string sourceFilePath, string destDirectoryPath, bool overwrite = true)
+        {
+            if (!Directory.Exists(destDirectoryPath))
+            {
+                Directory.CreateDirectory(destDirectoryPath);
+            }
+
+            string fileName = Path.GetFileName(sourceFilePath);
+            string destFilePath = Path.Combine(destDirectoryPath, fileName);
+
+            File.Copy(sourceFilePath, destFilePath, overwrite);
         }
 
         /// <summary>

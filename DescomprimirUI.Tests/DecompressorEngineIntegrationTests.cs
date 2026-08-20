@@ -34,6 +34,12 @@ namespace DescomprimirUI.Tests
 
         private void CreateSampleZipArchive(string zipFilePath, Dictionary<string, string> entries)
         {
+            string dir = Path.GetDirectoryName(zipFilePath);
+            if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
+            {
+                Directory.CreateDirectory(dir);
+            }
+
             using (var zipStream = new FileStream(zipFilePath, FileMode.Create))
             using (var archive = new ZipArchive(zipStream, ZipArchiveMode.Create))
             {
@@ -61,22 +67,18 @@ namespace DescomprimirUI.Tests
             CreateSampleZipArchive(zipPath, entries);
 
             var engine = new DecompressorEngine();
-            var logs = new List<string>();
-            engine.OnLog += (msg, lvl) => logs.Add(msg);
 
             // Act
             await engine.RunDecompressionAsync(_sourceDir, _destDir, 10, CancellationToken.None);
 
             // Assert
-            // 1. Verificar extracción en DestDir usando la carpeta raíz única
             string extractedRoot = Path.Combine(_destDir, "MyGame");
             Assert.True(Directory.Exists(extractedRoot));
             Assert.True(File.Exists(Path.Combine(extractedRoot, "readme.txt")));
             Assert.True(File.Exists(Path.Combine(extractedRoot, "data", "levels.json")));
             Assert.Equal("Instrucciones del juego", File.ReadAllText(Path.Combine(extractedRoot, "readme.txt")));
 
-            // 2. Verificar que el archivo original se movió a done/
-            string doneDir = Path.Combine(_sourceDir, "done");
+            string doneDir = Path.Combine(_sourceDir, "_done");
             Assert.True(Directory.Exists(doneDir));
             Assert.True(File.Exists(Path.Combine(doneDir, "single_root_game.zip")));
             Assert.False(File.Exists(zipPath));
@@ -107,6 +109,223 @@ namespace DescomprimirUI.Tests
         }
 
         [Fact]
+        public async Task RunDecompressionAsync_CasoA_UnwrapsSingleIntermediateDirectory()
+        {
+            // Arrange
+            // Estructura: source/RedundantParent/ActualFolder/game.zip
+            // RedundantParent solo contiene ActualFolder (0 archivos). Debe desenvolverse (unwrap).
+            string outerDir = Path.Combine(_sourceDir, "RedundantParent", "ActualFolder");
+            string zipPath = Path.Combine(outerDir, "game.zip");
+            var entries = new Dictionary<string, string>
+            {
+                { "file.txt", "game content" }
+            };
+            CreateSampleZipArchive(zipPath, entries);
+
+            var engine = new DecompressorEngine();
+
+            // Act
+            await engine.RunDecompressionAsync(_sourceDir, _destDir, 10, CancellationToken.None);
+
+            // Assert
+            // Debe crearse en dest/ActualFolder/game (y NO dest/RedundantParent/ActualFolder/game)
+            string expectedTarget = Path.Combine(_destDir, "ActualFolder", "game");
+            Assert.True(Directory.Exists(expectedTarget));
+            Assert.True(File.Exists(Path.Combine(expectedTarget, "file.txt")));
+            Assert.False(Directory.Exists(Path.Combine(_destDir, "RedundantParent")));
+        }
+
+        [Fact]
+        public async Task RunDecompressionAsync_CasoB_DirectoryWithOnlyArchives_PreservesRelativeDirectory()
+        {
+            // Arrange
+            // Estructura: source/Downloads/archive1.zip
+            string subDir = Path.Combine(_sourceDir, "Downloads");
+            string zipPath = Path.Combine(subDir, "archive1.zip");
+            var entries = new Dictionary<string, string>
+            {
+                { "data.txt", "12345" }
+            };
+            CreateSampleZipArchive(zipPath, entries);
+
+            var engine = new DecompressorEngine();
+
+            // Act
+            await engine.RunDecompressionAsync(_sourceDir, _destDir, 10, CancellationToken.None);
+
+            // Assert
+            string expectedTarget = Path.Combine(_destDir, "Downloads", "archive1");
+            Assert.True(Directory.Exists(expectedTarget));
+            Assert.True(File.Exists(Path.Combine(expectedTarget, "data.txt")));
+        }
+
+        [Fact]
+        public async Task RunDecompressionAsync_CasoC_MixedFilesAndArchives_CopiesFilesAndExtractsArchives()
+        {
+            // Arrange
+            // Estructura: source/Package/guide.pdf + source/Package/bundle.zip
+            string subDir = Path.Combine(_sourceDir, "Package");
+            Directory.CreateDirectory(subDir);
+            File.WriteAllText(Path.Combine(subDir, "guide.pdf"), "%PDF-Sample");
+
+            string zipPath = Path.Combine(subDir, "bundle.zip");
+            var entries = new Dictionary<string, string>
+            {
+                { "video.mp4", "mp4data" }
+            };
+            CreateSampleZipArchive(zipPath, entries);
+
+            var engine = new DecompressorEngine();
+
+            // Act
+            await engine.RunDecompressionAsync(_sourceDir, _destDir, 10, CancellationToken.None);
+
+            // Assert
+            // 1. Archivo no comprimido copiado en dest/Package/guide.pdf
+            string copiedFile = Path.Combine(_destDir, "Package", "guide.pdf");
+            Assert.True(File.Exists(copiedFile));
+            Assert.Equal("%PDF-Sample", File.ReadAllText(copiedFile));
+
+            // 2. Archivo comprimido extraído en dest/Package/bundle/video.mp4
+            string extractedFile = Path.Combine(_destDir, "Package", "bundle", "video.mp4");
+            Assert.True(File.Exists(extractedFile));
+        }
+
+        [Fact]
+        public async Task RunDecompressionAsync_CasoD_NestedHierarchies_PreservesFullStructure()
+        {
+            // Arrange
+            // Estructura: source/Categories/Retro/Arcade/mame.zip y source/Categories/Retro/Console/snes.txt
+            string arcadeDir = Path.Combine(_sourceDir, "Categories", "Retro", "Arcade");
+            string consoleDir = Path.Combine(_sourceDir, "Categories", "Retro", "Console");
+            string modernDir = Path.Combine(_sourceDir, "Categories", "Modern");
+
+            Directory.CreateDirectory(consoleDir);
+            File.WriteAllText(Path.Combine(consoleDir, "snes.txt"), "16-bit");
+
+            Directory.CreateDirectory(modernDir);
+            File.WriteAllText(Path.Combine(modernDir, "info.txt"), "modern games");
+
+            string zipPath = Path.Combine(arcadeDir, "mame.zip");
+            var entries = new Dictionary<string, string>
+            {
+                { "rom.bin", "ROMDATA" }
+            };
+            CreateSampleZipArchive(zipPath, entries);
+
+            var engine = new DecompressorEngine();
+
+            // Act
+            await engine.RunDecompressionAsync(_sourceDir, _destDir, 10, CancellationToken.None);
+
+            // Assert
+            string expectedModernFile = Path.Combine(_destDir, "Categories", "Modern", "info.txt");
+            Assert.True(File.Exists(expectedModernFile));
+
+            string expectedConsoleFile = Path.Combine(_destDir, "Categories", "Retro", "Console", "snes.txt");
+            Assert.True(File.Exists(expectedConsoleFile));
+
+            string expectedArcadeExtraction = Path.Combine(_destDir, "Categories", "Retro", "Arcade", "mame", "rom.bin");
+            Assert.True(File.Exists(expectedArcadeExtraction));
+        }
+
+        [Fact]
+        public async Task RunDecompressionAsync_RootDirectory_WhenAllItemsSucceed_MovesEntireFolderToDone()
+        {
+            // Arrange
+            string workFolder = Path.Combine(_sourceDir, "ProjectWork");
+            Directory.CreateDirectory(workFolder);
+            File.WriteAllText(Path.Combine(workFolder, "doc.txt"), "hello world");
+
+            string zipPath = Path.Combine(workFolder, "code.zip");
+            CreateSampleZipArchive(zipPath, new Dictionary<string, string>
+            {
+                { "main.cs", "class Program {}" }
+            });
+
+            var engine = new DecompressorEngine();
+
+            // Act
+            await engine.RunDecompressionAsync(_sourceDir, _destDir, 10, CancellationToken.None);
+
+            // Assert
+            // 1. Extraído en destino
+            Assert.True(File.Exists(Path.Combine(_destDir, "ProjectWork", "doc.txt")));
+            Assert.True(File.Exists(Path.Combine(_destDir, "ProjectWork", "code", "main.cs")));
+
+            // 2. Carpeta completa movida a _done
+            string doneTarget = Path.Combine(_sourceDir, "_done", "ProjectWork");
+            Assert.True(Directory.Exists(doneTarget));
+            Assert.True(File.Exists(Path.Combine(doneTarget, "doc.txt")));
+            Assert.True(File.Exists(Path.Combine(doneTarget, "code.zip")));
+
+            // 3. Origen original ya no existe
+            Assert.False(Directory.Exists(workFolder));
+        }
+
+        [Fact]
+        public async Task RunDecompressionAsync_RootDirectory_WhenItemFails_DoesNotMoveToDone()
+        {
+            // Arrange
+            string workFolder = Path.Combine(_sourceDir, "FailingUnit");
+            Directory.CreateDirectory(workFolder);
+            File.WriteAllText(Path.Combine(workFolder, "doc.txt"), "data");
+
+            // Crear archivo corrupto (no es un zip válido)
+            string corruptZip = Path.Combine(workFolder, "corrupt.zip");
+            File.WriteAllBytes(corruptZip, new byte[] { 0x00, 0x01, 0x02, 0x03 });
+
+            var engine = new DecompressorEngine();
+
+            // Act
+            await engine.RunDecompressionAsync(_sourceDir, _destDir, 10, CancellationToken.None);
+
+            // Assert
+            // La carpeta NO debe haberse movido a _done debido al fallo transaccional
+            string doneTarget = Path.Combine(_sourceDir, "_done", "FailingUnit");
+            Assert.False(Directory.Exists(doneTarget));
+
+            // Permanece intacta en origen
+            Assert.True(Directory.Exists(workFolder));
+            Assert.True(File.Exists(corruptZip));
+            Assert.True(File.Exists(Path.Combine(workFolder, "doc.txt")));
+        }
+
+        [Fact]
+        public async Task RunDecompressionAsync_WhenDoneDirectoryAlreadyExists_HandlesCollisionsSafely()
+        {
+            // Arrange
+            string existingDone = Path.Combine(_sourceDir, "_done", "CollidingFolder");
+            Directory.CreateDirectory(existingDone);
+            File.WriteAllText(Path.Combine(existingDone, "old.txt"), "old");
+
+            string workFolder = Path.Combine(_sourceDir, "CollidingFolder");
+            Directory.CreateDirectory(workFolder);
+            File.WriteAllText(Path.Combine(workFolder, "new.txt"), "new");
+
+            string zipPath = Path.Combine(workFolder, "test.zip");
+            CreateSampleZipArchive(zipPath, new Dictionary<string, string>
+            {
+                { "sample.txt", "data" }
+            });
+
+            var engine = new DecompressorEngine();
+
+            // Act
+            await engine.RunDecompressionAsync(_sourceDir, _destDir, 10, CancellationToken.None);
+
+            // Assert
+            // La carpeta anterior en _done/CollidingFolder permanece intacta
+            Assert.True(File.Exists(Path.Combine(existingDone, "old.txt")));
+
+            // La nueva se mueve como _done/CollidingFolder_1
+            string expectedUniqueDone = Path.Combine(_sourceDir, "_done", "CollidingFolder_1");
+            Assert.True(Directory.Exists(expectedUniqueDone));
+            Assert.True(File.Exists(Path.Combine(expectedUniqueDone, "new.txt")));
+            Assert.True(File.Exists(Path.Combine(expectedUniqueDone, "test.zip")));
+        }
+
+        [Fact]
         public async Task RunDecompressionAsync_WhenCancelled_HaltsExecutionCleanly()
         {
             // Arrange
@@ -118,7 +337,7 @@ namespace DescomprimirUI.Tests
             CreateSampleZipArchive(zipPath, entries);
 
             var cts = new CancellationTokenSource();
-            cts.Cancel(); // Cancelación inmediata previa
+            cts.Cancel();
             var engine = new DecompressorEngine();
 
             // Act & Assert
