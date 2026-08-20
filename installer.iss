@@ -1,7 +1,7 @@
 ; Script de Inno Setup para Descomprimir Inteligente
 #define MyAppName "Descomprimir Inteligente"
 #define MyAppVersion "1.0.0"
-#define MyAppPublisher "Descompriir"
+#define MyAppPublisher "Descomprime"
 #define MyAppExeName "DescomprimirUI.exe"
 
 [Setup]

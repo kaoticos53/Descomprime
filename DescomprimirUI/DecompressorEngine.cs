@@ -1,627 +1,967 @@
 using System;
+using System.Buffers;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
-using System.Runtime.InteropServices;
-using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
+using DescomprimirUI.Helpers;
+using DescomprimirUI.Models;
 using SharpCompress.Archives;
 using SharpCompress.Common;
+using SharpCompress.Readers;
 
 namespace DescomprimirUI
 {
+    /// <summary>
+    /// Motor central de alto rendimiento para la exploración jerárquica, extracción determinista y gestión transaccional de unidades de trabajo en '_done'.
+    /// </summary>
     public class DecompressorEngine
     {
+        private const int BufferChunkSize = 131072; // 128 KB para máximo throughput en NVMe/SSD
+        private readonly ManualResetEventSlim _pauseEvent = new ManualResetEventSlim(true);
+        private readonly object _pauseLock = new object();
+
+        static DecompressorEngine()
+        {
+            int minThreads = Math.Max(Environment.ProcessorCount * 2, 16);
+            ThreadPool.SetMinThreads(minThreads, minThreads);
+        }
+
         public event Action<string, LogLevel> OnLog;
         public event Action<int, int> OnProgress;
         public event Action<DecompressionProgressInfo> OnDetailedProgress;
+        public event Action<bool> OnPauseStateChanged;
 
-        public enum LogLevel
+        public bool IsPaused { get; private set; } = false;
+        public AppLogLevel ConfiguredLogLevel { get; set; } = AppLogLevel.Verbose;
+        public int MaxDegreeOfParallelism { get; set; } = 0; // 0 = Automático (núcleos de CPU)
+        public List<string> Passwords { get; set; } = new List<string>();
+
+        private long _overallTotalBytes = 0;
+        private long _overallBytesExtracted = 0;
+        private int _processedCount = 0;
+        private long _lastProgressTicks = 0;
+
+        public enum WorkUnitType
         {
-            Info,
-            Warning,
-            Error,
-            Success,
-            Header
+            RootArchive,
+            RootDirectory,
+            LooseFile
         }
 
-        public class ArchiveItemInfo
+        public class WorkUnit
         {
-            public string Path { get; set; }
-            public long Size { get; set; }
-            public bool IsDirectory { get; set; }
+            public WorkUnitType Type { get; set; }
+            public string RootSourcePath { get; set; }
+            public string Name { get; set; }
+            public List<ArchiveScanContext> Archives { get; set; } = new List<ArchiveScanContext>();
+            public List<(string SourceFile, string TargetDir)> FilesToCopy { get; set; } = new List<(string, string)>();
+            public List<string> RootArchiveParts { get; set; } = new List<string>();
+            public bool HasErrors { get; set; } = false;
         }
 
-        public DecompressorEngine()
+        public class ArchiveScanContext
         {
+            public string ArchivePath { get; set; }
+            public string ArchiveName { get; set; }
+            public string TargetExtractDir { get; set; }
+            public List<string> Parts { get; set; }
+            public string CleanBaseName { get; set; }
+            public List<ArchiveItemInfo> Items { get; set; }
+            public string WorkingPassword { get; set; }
+            public string SingleRootFolder { get; set; }
+            public long UncompressedSizeBytes { get; set; }
         }
 
-        // Win32 API para obtener espacio libre en disco de forma robusta (sostiene rutas locales y de red UNC)
-        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Auto)]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        private static extern bool GetDiskFreeSpaceEx(
-            string lpDirectoryName,
-            out ulong lpFreeBytesAvailable,
-            out ulong lpTotalNumberOfBytes,
-            out ulong lpTotalNumberOfFreeBytes);
+        public void Pause()
+        {
+            if (!IsPaused)
+            {
+                IsPaused = true;
+                _pauseEvent.Reset();
+                Log("\n⏸ [PAUSA] Descompresión suspendida temporalmente por el usuario.", LogLevel.Warning);
+                OnPauseStateChanged?.Invoke(true);
+            }
+        }
+
+        public void Resume()
+        {
+            if (IsPaused)
+            {
+                IsPaused = false;
+                _pauseEvent.Set();
+                Log("▶ [REANUDAR] Continuando la descompresión...", LogLevel.Success);
+                OnPauseStateChanged?.Invoke(false);
+            }
+        }
 
         private void Log(string message, LogLevel level = LogLevel.Info)
         {
-            OnLog?.Invoke(message, level);
+            switch (ConfiguredLogLevel)
+            {
+                case AppLogLevel.Debug:
+                    OnLog?.Invoke(message, level);
+                    break;
+                case AppLogLevel.Verbose:
+                    if (level != LogLevel.Debug)
+                    {
+                        OnLog?.Invoke(message, level);
+                    }
+                    break;
+                case AppLogLevel.Summary:
+                    if (level == LogLevel.Success || level == LogLevel.Error || level == LogLevel.Header || level == LogLevel.Warning)
+                    {
+                        OnLog?.Invoke(message, level);
+                    }
+                    break;
+                case AppLogLevel.WarningsAndErrors:
+                    if (level == LogLevel.Warning || level == LogLevel.Error || level == LogLevel.Header)
+                    {
+                        OnLog?.Invoke(message, level);
+                    }
+                    break;
+                case AppLogLevel.ErrorsOnly:
+                    if (level == LogLevel.Error)
+                    {
+                        OnLog?.Invoke(message, level);
+                    }
+                    break;
+            }
+        }
+
+        /// <summary>
+        /// Emite un mensaje de depuración técnica ultra-detallado.
+        /// Mediante [Conditional("DEBUG")], el compilador de C# elimina por completo
+        /// todas las llamadas e interpolaciones en la compilación de Producción / Release.
+        /// </summary>
+        [Conditional("DEBUG")]
+        private void LogDebug(string message)
+        {
+            if (ConfiguredLogLevel == AppLogLevel.Debug)
+            {
+                OnLog?.Invoke(message, LogLevel.Debug);
+            }
         }
 
         public ulong GetFreeSpaceBytes(string path)
         {
-            string absPath = Path.GetFullPath(path);
-            if (GetDiskFreeSpaceEx(absPath, out ulong freeBytes, out _, out _))
+            return DiskSpaceHelper.GetFreeSpaceBytes(path);
+        }
+
+        private static string _cachedSevenZipPath;
+        private static bool _sevenZipPathChecked;
+
+        public static string GetSevenZipBinaryPath()
+        {
+            if (_sevenZipPathChecked) return _cachedSevenZipPath;
+
+            string default64 = @"C:\Program Files\7-Zip\7z.exe";
+            if (File.Exists(default64))
             {
-                return freeBytes;
+                _cachedSevenZipPath = default64;
+                _sevenZipPathChecked = true;
+                return _cachedSevenZipPath;
+            }
+
+            string default32 = @"C:\Program Files (x86)\7-Zip\7z.exe";
+            if (File.Exists(default32))
+            {
+                _cachedSevenZipPath = default32;
+                _sevenZipPathChecked = true;
+                return _cachedSevenZipPath;
             }
 
             try
             {
-                string root = Path.GetPathRoot(absPath);
-                var drive = new DriveInfo(root);
-                return (ulong)drive.AvailableFreeSpace;
-            }
-            catch (Exception ex)
-            {
-                Log($"No se pudo verificar el espacio en disco para '{absPath}': {ex.Message}. Se asumirá espacio ilimitado.", LogLevel.Warning);
-                return ulong.MaxValue;
-            }
-        }
-
-        private static bool IsSecondaryPart(string filePath)
-        {
-            string ext = Path.GetExtension(filePath).ToLower();
-            string name = Path.GetFileName(filePath).ToLower();
-
-            // 7z dividido: .7z.002, .7z.003...
-            if (Regex.IsMatch(name, @"\.7z\.\d+$") && !name.EndsWith(".7z.001"))
-            {
-                return true;
-            }
-            // rar dividido moderno
-            var rarMatch = Regex.Match(name, @"\.part(\d+)\.rar$");
-            if (rarMatch.Success)
-            {
-                if (int.TryParse(rarMatch.Groups[1].Value, out int partNum) && partNum != 1)
+                var pathEnv = Environment.GetEnvironmentVariable("PATH");
+                if (!string.IsNullOrEmpty(pathEnv))
                 {
-                    return true;
-                }
-            }
-            // rar dividido antiguo
-            if (Regex.IsMatch(ext, @"^\.r\d{2,}$"))
-            {
-                return true;
-            }
-            // zip dividido
-            if (Regex.IsMatch(ext, @"^\.z\d{2,}$"))
-            {
-                return true;
-            }
-            return false;
-        }
-
-        private List<string> GetArchiveParts(string mainFilePath)
-        {
-            var parts = new List<string> { mainFilePath };
-            var fileInfo = new FileInfo(mainFilePath);
-            var parentDir = fileInfo.DirectoryName;
-            var name = fileInfo.Name;
-            var ext = fileInfo.Extension.ToLower();
-
-            if (string.IsNullOrEmpty(parentDir)) return parts;
-
-            var rarMatch = Regex.Match(name, @"^(.*)\.part\d+\.rar$", RegexOptions.IgnoreCase);
-            if (rarMatch.Success)
-            {
-                string prefix = rarMatch.Groups[1].Value;
-                var siblings = Directory.GetFiles(parentDir, "*.*", SearchOption.TopDirectoryOnly);
-                foreach (var sibling in siblings)
-                {
-                    var sibName = Path.GetFileName(sibling);
-                    if (Regex.IsMatch(sibName, "^" + Regex.Escape(prefix) + @"\.part\d+\.rar$", RegexOptions.IgnoreCase))
+                    foreach (var p in pathEnv.Split(';', StringSplitOptions.RemoveEmptyEntries))
                     {
-                        if (string.Compare(sibling, mainFilePath, StringComparison.OrdinalIgnoreCase) != 0)
+                        string candidate = Path.Combine(p.Trim(), "7z.exe");
+                        if (File.Exists(candidate))
                         {
-                            parts.Add(sibling);
+                            _cachedSevenZipPath = candidate;
+                            break;
                         }
                     }
                 }
             }
-            var szMatch = Regex.Match(name, @"^(.*)\.7z\.001$", RegexOptions.IgnoreCase);
-            if (szMatch.Success)
+            catch { }
+
+            _sevenZipPathChecked = true;
+            return _cachedSevenZipPath;
+        }
+
+        private (List<ArchiveItemInfo> Items, string WorkingPassword) GetArchiveItems(string archivePath)
+        {
+            var candidates = new List<string> { null };
+            if (Passwords != null && Passwords.Count > 0)
             {
-                string prefix = szMatch.Groups[1].Value;
-                var siblings = Directory.GetFiles(parentDir, "*.*", SearchOption.TopDirectoryOnly);
-                foreach (var sibling in siblings)
+                foreach (var p in Passwords)
                 {
-                    var sibName = Path.GetFileName(sibling);
-                    if (Regex.IsMatch(sibName, "^" + Regex.Escape(prefix) + @"\.7z\.\d+$", RegexOptions.IgnoreCase))
+                    if (!string.IsNullOrEmpty(p) && !candidates.Contains(p))
                     {
-                        if (string.Compare(sibling, mainFilePath, StringComparison.OrdinalIgnoreCase) != 0)
+                        candidates.Add(p);
+                    }
+                }
+            }
+
+            Exception lastEx = null;
+            bool wasEncrypted = false;
+
+            foreach (var pwd in candidates)
+            {
+                try
+                {
+                    var options = new ReaderOptions { Password = pwd };
+                    using (var archive = ArchiveFactory.OpenArchive(archivePath, options))
+                    {
+                        var items = new List<ArchiveItemInfo>();
+                        bool anyEncrypted = false;
+                        foreach (var entry in archive.Entries)
                         {
-                            parts.Add(sibling);
+                            if (entry.IsEncrypted) anyEncrypted = true;
+                            items.Add(new ArchiveItemInfo
+                            {
+                                Path = entry.Key,
+                                Size = entry.Size,
+                                IsDirectory = entry.IsDirectory
+                            });
                         }
+
+                        if (anyEncrypted && string.IsNullOrEmpty(pwd))
+                        {
+                            wasEncrypted = true;
+                            continue;
+                        }
+
+                        return (items, pwd);
                     }
                 }
-            }
-            else if (ext == ".rar")
-            {
-                string prefix = Path.GetFileNameWithoutExtension(mainFilePath);
-                var siblings = Directory.GetFiles(parentDir, "*.*", SearchOption.TopDirectoryOnly);
-                foreach (var sibling in siblings)
+                catch (Exception ex)
                 {
-                    var sibExt = Path.GetExtension(sibling).ToLower();
-                    var sibPrefix = Path.GetFileNameWithoutExtension(sibling);
-                    if (string.Compare(sibPrefix, prefix, StringComparison.OrdinalIgnoreCase) == 0 && Regex.IsMatch(sibExt, @"^\.r\d{2,}$"))
-                    {
-                        parts.Add(sibling);
-                    }
-                }
-            }
-            else if (ext == ".zip")
-            {
-                string prefix = Path.GetFileNameWithoutExtension(mainFilePath);
-                var siblings = Directory.GetFiles(parentDir, "*.*", SearchOption.TopDirectoryOnly);
-                foreach (var sibling in siblings)
-                {
-                    var sibExt = Path.GetExtension(sibling).ToLower();
-                    var sibPrefix = Path.GetFileNameWithoutExtension(sibling);
-                    if (string.Compare(sibPrefix, prefix, StringComparison.OrdinalIgnoreCase) == 0 && Regex.IsMatch(sibExt, @"^\.z\d{2,}$"))
-                    {
-                        parts.Add(sibling);
-                    }
+                    lastEx = ex;
+                    wasEncrypted = true;
                 }
             }
 
-            return parts;
+            if (wasEncrypted)
+            {
+                Log($"  [AVISO SEGURIDAD] '{Path.GetFileName(archivePath)}' parece estar protegido por contraseña o tener cabeceras cifradas.", LogLevel.Warning);
+            }
+            else if (lastEx != null)
+            {
+                Log($"  [AVISO] No se pudo pre-leer el contenido de '{Path.GetFileName(archivePath)}': {lastEx.Message}", LogLevel.Warning);
+            }
+
+            return (null, null);
         }
 
-        private static string GetCleanArchiveBaseName(string filePath)
+        private static bool IsInsideDoneDirectory(string fullPath)
         {
-            string name = Path.GetFileName(filePath);
-            var rarMatch = Regex.Match(name, @"^(.*)\.part\d+\.rar$", RegexOptions.IgnoreCase);
-            if (rarMatch.Success) return rarMatch.Groups[1].Value;
+            if (string.IsNullOrEmpty(fullPath)) return false;
+            string sep = Path.DirectorySeparatorChar.ToString();
+            string altSep = "/";
 
-            var szMatch = Regex.Match(name, @"^(.*)\.7z\.001$", RegexOptions.IgnoreCase);
-            if (szMatch.Success) return szMatch.Groups[1].Value;
-
-            return Path.GetFileNameWithoutExtension(filePath);
+            return fullPath.IndexOf($"{sep}_done{sep}", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   fullPath.IndexOf($"{altSep}_done{altSep}", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   fullPath.EndsWith($"{sep}_done", StringComparison.OrdinalIgnoreCase) ||
+                   fullPath.EndsWith($"{altSep}_done", StringComparison.OrdinalIgnoreCase) ||
+                   fullPath.IndexOf($"{sep}done{sep}", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   fullPath.IndexOf($"{altSep}done{altSep}", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   fullPath.EndsWith($"{sep}done", StringComparison.OrdinalIgnoreCase) ||
+                   fullPath.EndsWith($"{altSep}done", StringComparison.OrdinalIgnoreCase);
         }
 
-        private List<ArchiveItemInfo> GetArchiveItems(string archivePath)
+        /// <summary>
+        /// Planifica la jerarquía de directorios aplicando las reglas deterministas de unwrap, copia de ficheros y asignación de rutas destino.
+        /// </summary>
+        public void PlanDirectoryHierarchy(
+            string currentSourceDir,
+            string sourceRootDir,
+            string destRootDir,
+            string currentRelativePath,
+            List<ArchiveScanContext> archivesToExtract,
+            List<(string SourceFile, string TargetDir)> filesToCopy,
+            CancellationToken ct)
         {
-            var items = new List<ArchiveItemInfo>();
-            using (var archive = ArchiveFactory.OpenArchive(archivePath))
+            ct.ThrowIfCancellationRequested();
+
+            if (IsInsideDoneDirectory(currentSourceDir))
             {
-                foreach (var entry in archive.Entries)
-                {
-                    items.Add(new ArchiveItemInfo
-                    {
-                        Path = entry.Key,
-                        Size = entry.Size,
-                        IsDirectory = entry.IsDirectory
-                    });
-                }
-            }
-            return items;
-        }
-
-        private static string GetArchiveRootStructure(List<ArchiveItemInfo> items)
-        {
-            if (items.Count == 0) return null;
-
-            var rootNames = new List<string>();
-            foreach (var item in items)
-            {
-                if (string.IsNullOrEmpty(item.Path)) continue;
-
-                string normalized = item.Path.Replace('\\', '/');
-                string[] parts = normalized.Split('/');
-                if (parts.Length > 0 && !string.IsNullOrEmpty(parts[0]))
-                {
-                    rootNames.Add(parts[0]);
-                }
-            }
-
-            var uniqueRoots = rootNames.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-            if (uniqueRoots.Count != 1) return null;
-
-            string singleRoot = uniqueRoots[0];
-            bool isFolder = false;
-
-            foreach (var item in items)
-            {
-                if (string.IsNullOrEmpty(item.Path)) continue;
-
-                string normalized = item.Path.Replace('\\', '/');
-                if (string.Compare(normalized, singleRoot, StringComparison.OrdinalIgnoreCase) == 0 && item.IsDirectory)
-                {
-                    isFolder = true;
-                    break;
-                }
-                if (normalized.StartsWith(singleRoot + "/", StringComparison.OrdinalIgnoreCase))
-                {
-                    isFolder = true;
-                    break;
-                }
-            }
-
-            return isFolder ? singleRoot : null;
-        }
-
-        private static string GetUniqueDirectoryName(string baseDir, string preferredName)
-        {
-            string targetPath = Path.Combine(baseDir, preferredName);
-            if (!Directory.Exists(targetPath)) return preferredName;
-
-            int counter = 1;
-            string uniqueName = $"{preferredName}_{counter}";
-            while (Directory.Exists(Path.Combine(baseDir, uniqueName)))
-            {
-                counter++;
-                uniqueName = $"{preferredName}_{counter}";
-            }
-            return uniqueName;
-        }
-
-        private static void MoveDirectoryContent(string sourceDir, string destDir)
-        {
-            if (!Directory.Exists(destDir))
-            {
-                Directory.CreateDirectory(destDir);
-            }
-
-            foreach (var dir in Directory.GetDirectories(sourceDir))
-            {
-                string dirName = Path.GetFileName(dir);
-                string targetDir = Path.Combine(destDir, dirName);
-                MoveDirectoryContent(dir, targetDir);
-            }
-
-            foreach (var file in Directory.GetFiles(sourceDir))
-            {
-                string fileName = Path.GetFileName(file);
-                string targetFile = Path.Combine(destDir, fileName);
-                if (File.Exists(targetFile))
-                {
-                    File.Delete(targetFile);
-                }
-                File.Move(file, targetFile);
-            }
-
-            Directory.Delete(sourceDir, true);
-        }
-
-        public async Task RunDecompressionAsync(string sourceDir, string destDir, int bufferMb, CancellationToken cancellationToken)
-        {
-            if (!Directory.Exists(sourceDir))
-            {
-                Log($"El directorio de origen '{sourceDir}' no existe.", LogLevel.Error);
                 return;
             }
 
-            if (!Directory.Exists(destDir))
+            // 1. Obtener subdirectorios ignorando '_done', 'done' y carpetas temporales
+            var rawSubDirs = Directory.GetDirectories(currentSourceDir);
+            var subDirs = new List<string>();
+            foreach (var d in rawSubDirs)
             {
-                Log($"Creando directorio de destino: {destDir}", LogLevel.Info);
-                Directory.CreateDirectory(destDir);
+                string name = Path.GetFileName(d);
+                if (string.Equals(name, "_done", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(name, "done", StringComparison.OrdinalIgnoreCase) ||
+                    name.StartsWith("_temp_extract_", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+                subDirs.Add(d);
             }
 
-            Log("=============================================", LogLevel.Header);
-            Log("  INICIANDO PROCESO DE DESCOMPRESION (NATIVO)", LogLevel.Header);
-            Log($"  Origen:  {sourceDir}", LogLevel.Info);
-            Log($"  Destino: {destDir}", LogLevel.Info);
-            Log("=============================================", LogLevel.Header);
+            // 2. Obtener ficheros inmediatos de este nivel
+            var rawFiles = Directory.GetFiles(currentSourceDir);
+            var primaryArchives = new List<string>();
+            var secondaryArchives = new List<string>();
+            var regularFiles = new List<string>();
 
-            var archiveExtensions = new HashSet<string> { ".zip", ".rar", ".7z", ".tar", ".gz", ".tgz", ".bz2" };
-
-            var allFiles = Directory.GetFiles(sourceDir, "*.*", SearchOption.AllDirectories);
-            var eligibleArchives = new List<string>();
-
-            foreach (var file in allFiles)
+            foreach (var f in rawFiles)
             {
-                cancellationToken.ThrowIfCancellationRequested();
+                if (MultiVolumeArchiveHelper.IsSupportedPrimaryArchive(f))
+                {
+                    primaryArchives.Add(f);
+                }
+                else if (MultiVolumeArchiveHelper.IsSecondaryPart(f))
+                {
+                    secondaryArchives.Add(f);
+                }
+                else
+                {
+                    regularFiles.Add(f);
+                }
+            }
 
-                var pathParts = file.Split(Path.DirectorySeparatorChar);
-                if (pathParts.Any(p => string.Equals(p, "done", StringComparison.OrdinalIgnoreCase)))
+            bool isRoot = string.Equals(Path.GetFullPath(currentSourceDir), Path.GetFullPath(sourceRootDir), StringComparison.OrdinalIgnoreCase);
+
+            // 3. Caso A: Unwrap de subdirectorio único si no tiene ficheros propios
+            if (!isRoot && primaryArchives.Count == 0 && secondaryArchives.Count == 0 && regularFiles.Count == 0 && subDirs.Count == 1)
+            {
+                string singleChild = subDirs[0];
+                string childName = Path.GetFileName(singleChild);
+                string parentOfCurrent = Path.GetDirectoryName(currentRelativePath);
+                string newRelative = string.IsNullOrEmpty(parentOfCurrent)
+                    ? childName
+                    : Path.Combine(parentOfCurrent, childName);
+
+                PlanDirectoryHierarchy(singleChild, sourceRootDir, destRootDir, newRelative, archivesToExtract, filesToCopy, ct);
+                return;
+            }
+
+            // Carpeta destino calculada para este nivel
+            string currentTargetDir = string.IsNullOrEmpty(currentRelativePath)
+                ? destRootDir
+                : Path.Combine(destRootDir, currentRelativePath);
+
+            LogDebug($"    [DEBUG EXPLORACIÓN] Carpeta: '{currentSourceDir}' -> {primaryArchives.Count} primarios, {secondaryArchives.Count} secundarios, {regularFiles.Count} regulares, {subDirs.Count} subcarpetas (Destino: '{currentTargetDir}').");
+
+            // Ficheros regulares no comprimidos (Caso C)
+            foreach (var regFile in regularFiles)
+            {
+                filesToCopy.Add((regFile, currentTargetDir));
+            }
+
+            // Archivos comprimidos primarios (Nivel Raíz, Caso B, Caso C)
+            foreach (var arc in primaryArchives)
+            {
+                archivesToExtract.Add(new ArchiveScanContext
+                {
+                    ArchivePath = arc,
+                    ArchiveName = Path.GetFileName(arc),
+                    TargetExtractDir = currentTargetDir,
+                    Parts = MultiVolumeArchiveHelper.FindAllParts(arc),
+                    CleanBaseName = MultiVolumeArchiveHelper.GetCleanArchiveBaseName(arc)
+                });
+            }
+
+            // Subdirectorios anidados (Caso D / Recursión)
+            foreach (var subDir in subDirs)
+            {
+                string subName = Path.GetFileName(subDir);
+                string subRelative = string.IsNullOrEmpty(currentRelativePath)
+                    ? subName
+                    : Path.Combine(currentRelativePath, subName);
+
+                PlanDirectoryHierarchy(subDir, sourceRootDir, destRootDir, subRelative, archivesToExtract, filesToCopy, ct);
+            }
+        }
+
+        public List<WorkUnit> PlanWorkUnits(string sourceRootDir, string destRootDir, CancellationToken ct)
+        {
+            var units = new List<WorkUnit>();
+
+            // 1. Subdirectorios de primer nivel en <origen>
+            var firstLevelDirs = Directory.GetDirectories(sourceRootDir);
+            foreach (var dir in firstLevelDirs)
+            {
+                ct.ThrowIfCancellationRequested();
+                string dirName = Path.GetFileName(dir);
+                if (string.Equals(dirName, "_done", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(dirName, "done", StringComparison.OrdinalIgnoreCase) ||
+                    dirName.StartsWith("_temp_extract_", StringComparison.OrdinalIgnoreCase))
                 {
                     continue;
                 }
 
-                string ext = Path.GetExtension(file).ToLower();
-                bool isFirstVolume = file.EndsWith(".7z.001", StringComparison.OrdinalIgnoreCase);
-
-                if ((archiveExtensions.Contains(ext) || isFirstVolume) && !IsSecondaryPart(file))
+                var unit = new WorkUnit
                 {
-                    eligibleArchives.Add(file);
+                    Type = WorkUnitType.RootDirectory,
+                    RootSourcePath = dir,
+                    Name = dirName
+                };
+
+                PlanDirectoryHierarchy(dir, sourceRootDir, destRootDir, dirName, unit.Archives, unit.FilesToCopy, ct);
+
+                if (unit.Archives.Count > 0 || unit.FilesToCopy.Count > 0)
+                {
+                    units.Add(unit);
+                    LogDebug($"  [DEBUG UNIDAD] Planificada subcarpeta '{unit.Name}': {unit.Archives.Count} comprimidos, {unit.FilesToCopy.Count} ficheros a copiar.");
                 }
             }
 
-            if (eligibleArchives.Count == 0)
+            // 2. Archivos sueltos en la raíz de <origen>
+            var rootFiles = Directory.GetFiles(sourceRootDir);
+            var rootPrimaryArchives = new List<string>();
+            var rootSecondaryArchives = new List<string>();
+            var rootRegularFiles = new List<string>();
+
+            foreach (var f in rootFiles)
             {
-                Log("No se encontraron archivos comprimidos para procesar.", LogLevel.Warning);
+                if (MultiVolumeArchiveHelper.IsSupportedPrimaryArchive(f))
+                {
+                    rootPrimaryArchives.Add(f);
+                }
+                else if (MultiVolumeArchiveHelper.IsSecondaryPart(f))
+                {
+                    rootSecondaryArchives.Add(f);
+                }
+                else
+                {
+                    rootRegularFiles.Add(f);
+                }
+            }
+
+            foreach (var regFile in rootRegularFiles)
+            {
+                var unit = new WorkUnit
+                {
+                    Type = WorkUnitType.LooseFile,
+                    RootSourcePath = regFile,
+                    Name = Path.GetFileName(regFile)
+                };
+                unit.FilesToCopy.Add((regFile, destRootDir));
+                units.Add(unit);
+                LogDebug($"  [DEBUG UNIDAD] Planificado fichero suelto '{unit.Name}'.");
+            }
+
+            foreach (var arc in rootPrimaryArchives)
+            {
+                var parts = MultiVolumeArchiveHelper.FindAllParts(arc);
+                var unit = new WorkUnit
+                {
+                    Type = WorkUnitType.RootArchive,
+                    RootSourcePath = arc,
+                    Name = Path.GetFileName(arc),
+                    RootArchiveParts = parts
+                };
+                unit.Archives.Add(new ArchiveScanContext
+                {
+                    ArchivePath = arc,
+                    ArchiveName = Path.GetFileName(arc),
+                    TargetExtractDir = destRootDir,
+                    Parts = parts,
+                    CleanBaseName = MultiVolumeArchiveHelper.GetCleanArchiveBaseName(arc)
+                });
+                units.Add(unit);
+                LogDebug($"  [DEBUG UNIDAD] Planificado archivo comprimido '{unit.Name}' (Partes: {parts.Count}).");
+            }
+
+            return units;
+        }
+
+        public async Task RunDecompressionAsync(
+            string sourceDir,
+            string destDir,
+            int bufferMb = 50,
+            CancellationToken cancellationToken = default)
+        {
+            if (string.IsNullOrWhiteSpace(sourceDir) || !Directory.Exists(sourceDir))
+            {
+                throw new DirectoryNotFoundException($"El directorio de origen '{sourceDir}' no existe.");
+            }
+
+            if (string.IsNullOrWhiteSpace(destDir))
+            {
+                throw new ArgumentException("El directorio de destino no puede estar vacío.", nameof(destDir));
+            }
+
+            string rootDoneDir = Path.Combine(sourceDir, "_done");
+
+            Log("=============================================", LogLevel.Header);
+            Log("  INICIANDO DESCOMPRESION JERARQUICA TRANSACCIONAL", LogLevel.Header);
+            Log($"  Origen:      {sourceDir}", LogLevel.Info);
+            Log($"  Destino:     {destDir}", LogLevel.Info);
+            Log($"  Carpeta Fin: {rootDoneDir}", LogLevel.Info);
+
+            int concurrency = MaxDegreeOfParallelism > 0 ? MaxDegreeOfParallelism : Environment.ProcessorCount;
+            Log($"  Paralelismo: {concurrency} hilos de CPU", LogLevel.Info);
+            string sevenZipDetected = GetSevenZipBinaryPath();
+            LogDebug($"  [DEBUG MOTOR] 7-Zip nativo: {(string.IsNullOrEmpty(sevenZipDetected) ? "No instalado (usando SharpCompress C#)" : sevenZipDetected)}");
+            Log("=============================================\n", LogLevel.Header);
+
+            // 1. Planificación de Unidades de Trabajo
+            var workUnits = PlanWorkUnits(sourceDir, destDir, cancellationToken);
+            var allArchives = workUnits.SelectMany(u => u.Archives).ToList();
+            var allFilesToCopy = workUnits.SelectMany(u => u.FilesToCopy).ToList();
+            int totalArchives = allArchives.Count;
+
+            if (workUnits.Count == 0)
+            {
+                Log("No se encontraron archivos comprimidos ni ficheros para procesar en el directorio de origen.", LogLevel.Warning);
                 return;
             }
 
-            Log($"Se encontraron {eligibleArchives.Count} archivos comprimidos principales a procesar.", LogLevel.Info);
+            Log($"\nSe detectaron {workUnits.Count} unidad(es) de trabajo ({totalArchives} comprimido(s), {allFilesToCopy.Count} fichero(s) sueltos).\n", LogLevel.Info);
 
-            // Pre-escaneo para calcular el total global y cachear los elementos
-            long overallTotalBytes = 0;
-            var archiveItemsCache = new Dictionary<string, List<ArchiveItemInfo>>();
+            Interlocked.Exchange(ref _processedCount, 0);
+            Interlocked.Exchange(ref _overallBytesExtracted, 0);
+            Interlocked.Exchange(ref _overallTotalBytes, 0);
+            Interlocked.Exchange(ref _lastProgressTicks, 0);
 
-            Log("Pre-escaneando archivos comprimidos para calcular tamaño global...", LogLevel.Info);
-            foreach (var archive in eligibleArchives)
+            OnProgress?.Invoke(0, totalArchives);
+
+            // 2. Pre-cálculo y memoización de metadatos
+            var preScanOptions = new ParallelOptions
+            {
+                MaxDegreeOfParallelism = concurrency,
+                CancellationToken = cancellationToken
+            };
+
+            await Parallel.ForEachAsync(allArchives, preScanOptions, (context, ct) =>
+            {
+                ct.ThrowIfCancellationRequested();
+
+                var (items, knownPwd) = GetArchiveItems(context.ArchivePath);
+                long estBytes = items != null && items.Count > 0
+                    ? items.Where(i => !i.IsDirectory).Sum(i => i.Size)
+                    : new FileInfo(context.ArchivePath).Length * 2;
+
+                Interlocked.Add(ref _overallTotalBytes, estBytes);
+
+                context.Items = items;
+                context.WorkingPassword = knownPwd;
+                context.SingleRootFolder = ArchiveStructureHelper.DetectSingleRootFolder(items);
+                context.UncompressedSizeBytes = estBytes;
+
+                LogDebug($"  [DEBUG PRE-SCAN] '{context.ArchiveName}': {items?.Count ?? 0} entradas, tamaño est.={estBytes:N0} bytes, singleRoot='{context.SingleRootFolder ?? "(ninguno)"}'.");
+
+                return ValueTask.CompletedTask;
+            });
+
+            TriggerDetailedProgress(0, totalArchives, string.Empty, 0.0, 0.0);
+
+            // 3. Procesamiento transaccional por Unidad de Trabajo
+            foreach (var unit in workUnits)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                try
+                _pauseEvent.Wait(cancellationToken);
+
+                Log($"\n--- [UNIDAD DE TRABAJO] {unit.Name} ({unit.Type}) ---", LogLevel.Header);
+
+                bool unitSuccess = true;
+
+                // A. Copiar ficheros no comprimidos correspondientes a esta unidad
+                if (unit.FilesToCopy.Count > 0)
                 {
-                    var items = GetArchiveItems(archive);
-                    archiveItemsCache[archive] = items;
-                    foreach (var item in items)
+                    Log($"  Preservando {unit.FilesToCopy.Count} archivo(s) no comprimido(s)...", LogLevel.Info);
+                    foreach (var (srcFile, targetFolder) in unit.FilesToCopy)
                     {
-                        if (!item.IsDirectory)
+                        cancellationToken.ThrowIfCancellationRequested();
+                        _pauseEvent.Wait(cancellationToken);
+
+                        try
                         {
-                            overallTotalBytes += item.Size;
+                            FileSystemHelper.CopyFileSafely(srcFile, targetFolder, overwrite: true);
+                            Log($"    [COPIADO] '{Path.GetFileName(srcFile)}' -> '{targetFolder}'");
+                        }
+                        catch (Exception ex)
+                        {
+                            unitSuccess = false;
+                            unit.HasErrors = true;
+                            Log($"    [ERROR COPIA] '{Path.GetFileName(srcFile)}': {ex.Message}", LogLevel.Error);
                         }
                     }
                 }
-                catch (Exception ex)
+
+                // B. Descomprimir archivos de esta unidad
+                if (unit.Archives.Count > 0)
                 {
-                    Log($"  [Aviso] No se pudo leer '{Path.GetFileName(archive)}' durante pre-escaneo: {ex.Message}", LogLevel.Warning);
-                }
-            }
-
-            long overallBytesExtracted = 0;
-            int processedCount = 0;
-            
-            // Inicialización de progreso en UI
-            OnProgress?.Invoke(0, eligibleArchives.Count);
-            TriggerDetailedProgress(processedCount, eligibleArchives.Count, "Iniciando...", 0, 0);
-
-            DateTime lastProgressUpdate = DateTime.MinValue;
-
-            foreach (var archive in eligibleArchives)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-
-                string archiveName = Path.GetFileName(archive);
-                Log($"\nProcesando: {archive}", LogLevel.Info);
-
-                var parts = GetArchiveParts(archive);
-                if (parts.Count > 1)
-                {
-                    Log($"  Detectado archivo multi-parte. Partes encontradas ({parts.Count}):", LogLevel.Info);
-                    foreach (var part in parts)
+                    foreach (var archiveContext in unit.Archives)
                     {
-                        Log($"    - {Path.GetFileName(part)}", LogLevel.Info);
+                        cancellationToken.ThrowIfCancellationRequested();
+                        _pauseEvent.Wait(cancellationToken);
+
+                        bool success = await ProcessSingleArchiveAsync(archiveContext, sourceDir, destDir, bufferMb, totalArchives, cancellationToken);
+                        if (!success)
+                        {
+                            unitSuccess = false;
+                            unit.HasErrors = true;
+                        }
                     }
                 }
 
-                List<ArchiveItemInfo> items;
-                if (archiveItemsCache.ContainsKey(archive))
-                {
-                    items = archiveItemsCache[archive];
-                }
-                else
+                // C. Transacción de Finalización (Movimiento a _done)
+                if (unitSuccess && !unit.HasErrors)
                 {
                     try
                     {
-                        items = GetArchiveItems(archive);
-                    }
-                    catch (Exception ex)
-                    {
-                        Log($"  [ERROR] No se pudo leer el archivo: {ex.Message}", LogLevel.Error);
-                        continue;
-                    }
-                }
-
-                long currentArchiveTotalBytes = 0;
-                foreach (var item in items)
-                {
-                    if (!item.IsDirectory)
-                    {
-                        currentArchiveTotalBytes += item.Size;
-                    }
-                }
-
-                long requiredSpaceBytes = currentArchiveTotalBytes + (bufferMb * 1024 * 1024);
-                ulong freeSpaceBytes = GetFreeSpaceBytes(destDir);
-
-                string sizeText;
-                if (currentArchiveTotalBytes >= 1024 * 1024 * 1024)
-                {
-                    sizeText = $"{Math.Round(currentArchiveTotalBytes / (1024.0 * 1024.0 * 1024.0), 2)} GB";
-                }
-                else if (currentArchiveTotalBytes >= 1024 * 1024)
-                {
-                    sizeText = $"{Math.Round(currentArchiveTotalBytes / (1024.0 * 1024.0), 2)} MB";
-                }
-                else if (currentArchiveTotalBytes >= 1024)
-                {
-                    sizeText = $"{Math.Round(currentArchiveTotalBytes / 1024.0, 2)} KB";
-                }
-                else
-                {
-                    sizeText = $"{currentArchiveTotalBytes} Bytes";
-                }
-
-                double freeSpaceMb = Math.Round(freeSpaceBytes / (1024.0 * 1024.0), 2);
-
-                Log($"  Contenido: {items.Count} elementos ({sizeText} aprox. descomprimidos)");
-                Log($"  Espacio libre en destino: {freeSpaceMb} MB");
-
-                if (freeSpaceBytes < (ulong)requiredSpaceBytes)
-                {
-                    Log("  [CRITICO] Espacio en disco insuficiente en el destino.", LogLevel.Error);
-                    Log($"  Requerido (incluyendo buffer de {bufferMb} MB): {Math.Round(requiredSpaceBytes / (1024.0 * 1024.0), 2)} MB", LogLevel.Error);
-                    Log($"  Disponible: {freeSpaceMb} MB", LogLevel.Error);
-                    Log("  La ejecucion se detiene para evitar errores.", LogLevel.Error);
-                    Log("=============================================", LogLevel.Header);
-                    return;
-                }
-
-                string cleanBaseName = GetCleanArchiveBaseName(archive);
-                string singleRootFolder = GetArchiveRootStructure(items);
-
-                string tempDirName = "temp_extract_" + Guid.NewGuid().ToString("N");
-                string tempExtractDir = Path.Combine(destDir, tempDirName);
-                Directory.CreateDirectory(tempExtractDir);
-
-                Log("  Extrayendo...");
-                try
-                {
-                    var startTime = DateTime.Now;
-                    long currentArchiveBytesExtracted = 0;
-
-                    // Extraer nativamente con SharpCompress y reportar progreso manual
-                    await Task.Run(() =>
-                    {
-                        using (var openedArchive = ArchiveFactory.OpenArchive(archive))
+                        if (unit.Type == WorkUnitType.RootArchive)
                         {
-                            foreach (var entry in openedArchive.Entries)
+                            foreach (var partPath in unit.RootArchiveParts)
                             {
-                                cancellationToken.ThrowIfCancellationRequested();
-                                if (entry.IsDirectory) continue;
-
-                                string cleanKey = entry.Key.Replace('\\', '/');
-                                string targetPath = Path.Combine(tempExtractDir, cleanKey);
-
-                                string entryDirName = Path.GetDirectoryName(targetPath);
-                                if (!string.IsNullOrEmpty(entryDirName) && !Directory.Exists(entryDirName))
+                                if (File.Exists(partPath))
                                 {
-                                    Directory.CreateDirectory(entryDirName);
-                                }
-
-                                using (var entryStream = entry.OpenEntryStream())
-                                using (var destStream = new FileStream(targetPath, FileMode.Create, FileAccess.Write, FileShare.None, 81920))
-                                {
-                                    byte[] buffer = new byte[81920];
-                                    int bytesRead;
-                                    while ((bytesRead = entryStream.Read(buffer, 0, buffer.Length)) > 0)
-                                    {
-                                        cancellationToken.ThrowIfCancellationRequested();
-                                        destStream.Write(buffer, 0, bytesRead);
-
-                                        currentArchiveBytesExtracted += bytesRead;
-                                        overallBytesExtracted += bytesRead;
-
-                                        // Throttling: Actualizar progreso solo una vez por segundo
-                                        DateTime now = DateTime.Now;
-                                        if ((now - lastProgressUpdate).TotalSeconds >= 1.0)
-                                        {
-                                            lastProgressUpdate = now;
-
-                                            double currentPct = currentArchiveTotalBytes > 0
-                                                ? Math.Min(100.0, (currentArchiveBytesExtracted * 100.0) / currentArchiveTotalBytes)
-                                                : 100.0;
-
-                                            double overallPct = overallTotalBytes > 0
-                                                ? Math.Min(100.0, (overallBytesExtracted * 100.0) / overallTotalBytes)
-                                                : 100.0;
-
-                                            TriggerDetailedProgress(processedCount, eligibleArchives.Count, archiveName, currentPct, overallPct);
-                                        }
-                                    }
+                                    string movedPath = FileSystemHelper.MoveFileSafely(partPath, rootDoneDir, overwrite: false);
+                                    Log($"  [FINALIZADO] '{Path.GetFileName(partPath)}' movido a '_done/'.", LogLevel.Success);
+                                    LogDebug($"    [DEBUG TRANSACCIÓN] Archivo movido a: '{movedPath}'");
                                 }
                             }
                         }
-                    }, cancellationToken);
-
-                    // Forzar reporte de progreso al 100% para este archivo al finalizar
-                    double overallPctFinal = overallTotalBytes > 0
-                        ? Math.Min(100.0, (overallBytesExtracted * 100.0) / overallTotalBytes)
-                        : 100.0;
-                    TriggerDetailedProgress(processedCount, eligibleArchives.Count, archiveName, 100.0, overallPctFinal);
-
-                    var endTime = DateTime.Now;
-                    double duration = Math.Round((endTime - startTime).TotalSeconds, 2);
-                    Log($"  [EXITO] Extraccion completada con exito en {duration} segundos.", LogLevel.Success);
-
-                    if (singleRootFolder != null)
-                    {
-                        string extractedSourceDir = Path.Combine(tempExtractDir, singleRootFolder);
-                        string uniqueName = GetUniqueDirectoryName(destDir, singleRootFolder);
-                        string finalDestDir = Path.Combine(destDir, uniqueName);
-
-                        if (string.Compare(uniqueName, singleRootFolder, StringComparison.OrdinalIgnoreCase) != 0)
+                        else if (unit.Type == WorkUnitType.LooseFile)
                         {
-                            Log($"  [RENOMBRADO] La carpeta '{singleRootFolder}' ya existe. Renombrando a '{uniqueName}'.", LogLevel.Warning);
+                            if (File.Exists(unit.RootSourcePath))
+                            {
+                                string movedPath = FileSystemHelper.MoveFileSafely(unit.RootSourcePath, rootDoneDir, overwrite: false);
+                                Log($"  [FINALIZADO] '{Path.GetFileName(unit.RootSourcePath)}' movido a '_done/'.", LogLevel.Success);
+                                LogDebug($"    [DEBUG TRANSACCIÓN] Fichero movido a: '{movedPath}'");
+                            }
                         }
-                        else
+                        else if (unit.Type == WorkUnitType.RootDirectory)
                         {
-                            Log($"  Estructura: Usando la carpeta raiz '{singleRootFolder}'.");
+                            if (Directory.Exists(unit.RootSourcePath))
+                            {
+                                string movedDir = FileSystemHelper.MoveDirectorySafely(unit.RootSourcePath, rootDoneDir);
+                                Log($"  [FINALIZADO] Carpeta '{unit.Name}' movida íntegramente a '_done/' ({Path.GetFileName(movedDir)}).", LogLevel.Success);
+                                LogDebug($"    [DEBUG TRANSACCIÓN] Carpeta movida a: '{movedDir}'");
+                            }
                         }
-
-                        MoveDirectoryContent(extractedSourceDir, finalDestDir);
-                        Directory.Delete(tempExtractDir, true);
                     }
-                    else
+                    catch (Exception ex)
                     {
-                        string uniqueName = GetUniqueDirectoryName(destDir, cleanBaseName);
-                        string finalDestDir = Path.Combine(destDir, uniqueName);
-
-                        if (string.Compare(uniqueName, cleanBaseName, StringComparison.OrdinalIgnoreCase) != 0)
-                        {
-                            Log($"  [RENOMBRADO] La carpeta '{cleanBaseName}' ya existe. Renombrando a '{uniqueName}'.", LogLevel.Warning);
-                        }
-                        else
-                        {
-                            Log($"  Estructura: Creando la carpeta '{cleanBaseName}'.");
-                        }
-
-                        MoveDirectoryContent(tempExtractDir, finalDestDir);
-                    }
-
-                    string archiveDir = Path.GetDirectoryName(archive);
-                    string doneFolder = Path.Combine(archiveDir, "done");
-                    if (!Directory.Exists(doneFolder))
-                    {
-                        Directory.CreateDirectory(doneFolder);
-                    }
-
-                    foreach (var part in parts)
-                    {
-                        string destPartPath = Path.Combine(doneFolder, Path.GetFileName(part));
-                        if (File.Exists(destPartPath))
-                        {
-                            File.Delete(destPartPath);
-                        }
-                        Log($"  Moviendo '{Path.GetFileName(part)}' a 'done'...");
-                        File.Move(part, destPartPath);
+                        Log($"  [ERROR MOVER _DONE] No se pudo mover '{unit.Name}' a '_done/': {ex.Message}", LogLevel.Error);
                     }
                 }
-                catch (OperationCanceledException)
+                else
                 {
-                    Log("  [CANCELADO] Extraccion cancelada.", LogLevel.Warning);
-                    if (Directory.Exists(tempExtractDir))
-                    {
-                        try { Directory.Delete(tempExtractDir, true); } catch { }
-                    }
-                    throw;
+                    Log($"  [TRANSACCION CANCELADA] No se moverá '{unit.Name}' a '_done/' debido a errores. El contenido original permanece intacto.", LogLevel.Warning);
                 }
-                catch (Exception ex)
-                {
-                    Log($"  [ERROR] Falló la extracción del archivo: {ex.Message}", LogLevel.Error);
-                    if (Directory.Exists(tempExtractDir))
-                    {
-                        try { Directory.Delete(tempExtractDir, true); } catch { }
-                    }
-                }
-
-                processedCount++;
-                OnProgress?.Invoke(processedCount, eligibleArchives.Count);
-                double overallPctAfter = overallTotalBytes > 0
-                    ? Math.Min(100.0, (overallBytesExtracted * 100.0) / overallTotalBytes)
-                    : 100.0;
-                TriggerDetailedProgress(processedCount, eligibleArchives.Count, archiveName, 100.0, overallPctAfter);
             }
 
             Log("\n=============================================", LogLevel.Header);
-            Log("  PROCESO COMPLETADO CON EXITO", LogLevel.Header);
+            Log("  PROCESO COMPLETADO", LogLevel.Header);
             Log("=============================================", LogLevel.Header);
+        }
+
+        private async Task<bool> ProcessSingleArchiveAsync(
+            ArchiveScanContext context,
+            string sourceDir,
+            string destDir,
+            int bufferMb,
+            int totalArchives,
+            CancellationToken ct)
+        {
+            string archive = context.ArchivePath;
+            string archiveName = context.ArchiveName;
+            string targetBaseDir = context.TargetExtractDir;
+            var parts = context.Parts;
+            string cleanBaseName = context.CleanBaseName;
+            var items = context.Items;
+            string knownPwd = context.WorkingPassword;
+            string singleRootFolder = context.SingleRootFolder;
+            long uncompressedSizeBytes = context.UncompressedSizeBytes;
+
+            Log($"  Extrayendo: {archiveName} (Partes: {parts.Count}) -> Destino: {targetBaseDir}", LogLevel.Info);
+
+            string sizeText = uncompressedSizeBytes > (1024 * 1024 * 1024)
+                ? $"{uncompressedSizeBytes / (1024.0 * 1024 * 1024):0.00} GB"
+                : $"{uncompressedSizeBytes / (1024.0 * 1024):0.00} MB";
+
+            ulong requiredBytes = (ulong)uncompressedSizeBytes + (ulong)(bufferMb * 1024 * 1024);
+            ulong freeSpace = GetFreeSpaceBytes(targetBaseDir);
+
+            LogDebug($"    [DEBUG DISCO] Verificando '{targetBaseDir}': Libre = {freeSpace / (1024.0 * 1024.0):F2} MB | Requerido = {requiredBytes / (1024.0 * 1024.0):F2} MB");
+
+            while (freeSpace < requiredBytes)
+            {
+                lock (_pauseLock)
+                {
+                    if (!IsPaused)
+                    {
+                        double reqMB = requiredBytes / (1024.0 * 1024.0);
+                        double freeMB = freeSpace / (1024.0 * 1024.0);
+                        Log($"\n  [ESPACIO INSUFICIENTE] Se requieren {reqMB:0.00} MB pero solo hay {freeMB:0.00} MB libres.", LogLevel.Error);
+                        Log("  El proceso se ha PAUSADO automáticamente para que puedas liberar espacio en disco.", LogLevel.Warning);
+                        Log("  Libera espacio en el disco de destino y pulsa 'Reanudar' cuando estés listo.", LogLevel.Info);
+                        Pause();
+                    }
+                }
+
+                _pauseEvent.Wait(ct);
+                freeSpace = GetFreeSpaceBytes(targetBaseDir);
+            }
+
+            string tempExtractDir = Path.Combine(targetBaseDir, $"_temp_extract_{Guid.NewGuid():N}");
+            string canonicalTempDir = Path.GetFullPath(tempExtractDir);
+            var startTime = DateTime.Now;
+
+            LogDebug($"    [DEBUG TEMPORAL] Asignado directorio de trabajo: '{tempExtractDir}'");
+
+            try
+            {
+                Directory.CreateDirectory(tempExtractDir);
+
+                var passwordCandidates = new List<string>();
+                if (!string.IsNullOrEmpty(knownPwd))
+                {
+                    passwordCandidates.Add(knownPwd);
+                }
+                else
+                {
+                    passwordCandidates.Add(null);
+                    if (Passwords != null)
+                    {
+                        foreach (var p in Passwords)
+                        {
+                            if (!string.IsNullOrEmpty(p) && !passwordCandidates.Contains(p))
+                            {
+                                passwordCandidates.Add(p);
+                            }
+                        }
+                    }
+                }
+
+                bool extractionSuccess = false;
+                string successfulPassword = null;
+                Exception lastExtractionEx = null;
+                bool passwordErrorDetected = false;
+
+                long currentArchiveTotalBytes = uncompressedSizeBytes;
+                string sevenZipBin = GetSevenZipBinaryPath();
+
+                LogDebug($"    [DEBUG MOTOR] Motor predeterminado: SharpCompress (C#) | Motor de respaldo: {(string.IsNullOrEmpty(sevenZipBin) ? "No disponible" : $"7-Zip ({sevenZipBin})")}");
+
+                foreach (var pwd in passwordCandidates)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    _pauseEvent.Wait(ct);
+
+                    FileSystemHelper.SafeDeleteDirectory(tempExtractDir);
+                    Directory.CreateDirectory(tempExtractDir);
+
+                    bool currentCandidateSuccess = false;
+                    Exception internalEx = null;
+
+                    // 1. Motor Primario: SharpCompress nativo en C# (descompresor interno por defecto)
+                    try
+                    {
+                        LogDebug($"    [DEBUG MOTOR] Descomprimiendo con motor interno (SharpCompress) para '{archiveName}'...");
+                        currentCandidateSuccess = await ExtractInternalSharpCompressAsync(
+                            archive, pwd, tempExtractDir, canonicalTempDir,
+                            totalArchives, archiveName, currentArchiveTotalBytes, ct);
+                    }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        internalEx = ex;
+                        LogDebug($"    [DEBUG MOTOR INTERNO] Interrupción o error en motor interno: {ex.Message}");
+                    }
+
+                    // 2. Motor Secundario Fallback: Si el motor interno se congela o falla y 7-Zip está disponible
+                    if (!currentCandidateSuccess && !string.IsNullOrEmpty(sevenZipBin))
+                    {
+                        try
+                        {
+                            string reason = internalEx is TimeoutException
+                                ? "bloqueo / congelación en lectura de streams"
+                                : $"incompatibilidad de compresión ({internalEx?.Message})";
+
+                            Log($"    [FALLBACK 7-ZIP] '{archiveName}' requiere descompresor externo ({reason}). Conmutando a 7-Zip nativo...", LogLevel.Warning);
+
+                            FileSystemHelper.SafeDeleteDirectory(tempExtractDir);
+                            Directory.CreateDirectory(tempExtractDir);
+
+                            currentCandidateSuccess = await ExtractExternalSevenZipAsync(
+                                sevenZipBin, archive, pwd, tempExtractDir,
+                                totalArchives, archiveName, uncompressedSizeBytes, currentArchiveTotalBytes, ct);
+                        }
+                        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                        {
+                            throw;
+                        }
+                        catch (Exception ex)
+                        {
+                            lastExtractionEx = ex;
+                        }
+                    }
+
+                    if (currentCandidateSuccess)
+                    {
+                        successfulPassword = pwd;
+                        extractionSuccess = true;
+                        break;
+                    }
+                    else
+                    {
+                        passwordErrorDetected = true;
+                        if (internalEx != null) lastExtractionEx = internalEx;
+                    }
+                }
+
+                if (!extractionSuccess)
+                {
+                    if (passwordErrorDetected)
+                    {
+                        int testedCount = passwordCandidates.Count(p => p != null);
+                        Log($"    [ERROR CONTRASEÑA] '{archiveName}' está protegido por contraseña y no se encontró clave válida ({testedCount} probadas).", LogLevel.Error);
+                    }
+                    else
+                    {
+                        Log($"    [ERROR EXTRACCIÓN] Falló '{archiveName}': {lastExtractionEx?.Message}", LogLevel.Error);
+                    }
+
+                    FileSystemHelper.SafeDeleteDirectory(tempExtractDir);
+                    return false;
+                }
+
+                var endTime = DateTime.Now;
+                double duration = Math.Round((endTime - startTime).TotalSeconds, 2);
+                if (!string.IsNullOrEmpty(successfulPassword))
+                {
+                    Log($"    [ÉXITO] '{archiveName}' ({sizeText}) extraído en {duration}s [Clave: '{successfulPassword}'].", LogLevel.Success);
+                }
+                else
+                {
+                    Log($"    [ÉXITO] '{archiveName}' ({sizeText}) extraído en {duration}s.", LogLevel.Success);
+                }
+
+                if (!Directory.Exists(targetBaseDir))
+                {
+                    Directory.CreateDirectory(targetBaseDir);
+                }
+
+                // Regla de Extracción: Single Root vs Multi Root con Auto-detección posterior
+                string cleanRoot = singleRootFolder?.Trim('/', '\\', ' ');
+                string extractedSourceDir = !string.IsNullOrEmpty(cleanRoot) ? Path.Combine(tempExtractDir, cleanRoot) : null;
+
+                if (string.IsNullOrEmpty(extractedSourceDir) || !Directory.Exists(extractedSourceDir))
+                {
+                    try
+                    {
+                        var subDirs = Directory.GetDirectories(tempExtractDir);
+                        var looseFiles = Directory.GetFiles(tempExtractDir);
+                        LogDebug($"    [DEBUG POST-EXTRACCIÓN] '{archiveName}': {subDirs.Length} subdirectorios, {looseFiles.Length} ficheros sueltos en raíz temporal.");
+                        if (looseFiles.Length == 0 && subDirs.Length == 1)
+                        {
+                            cleanRoot = Path.GetFileName(subDirs[0]);
+                            extractedSourceDir = subDirs[0];
+                            LogDebug($"    [DEBUG AUTO-DETECT] Detectado directorio raíz único post-extracción: '{cleanRoot}'");
+                        }
+                    }
+                    catch { }
+                }
+
+                if (!string.IsNullOrEmpty(cleanRoot) && Directory.Exists(extractedSourceDir))
+                {
+                    string uniqueName = ArchiveStructureHelper.GetUniqueDirectoryName(targetBaseDir, cleanRoot);
+                    string finalDestDir = Path.Combine(targetBaseDir, uniqueName);
+
+                    if (string.Compare(uniqueName, cleanRoot, StringComparison.OrdinalIgnoreCase) != 0)
+                    {
+                        Log($"    [RENOMBRADO] Carpeta raíz '{cleanRoot}' ya existe en destino. Renombrando a '{uniqueName}'.", LogLevel.Warning);
+                    }
+                    else
+                    {
+                        Log($"    Estructura: Extrayendo directamente directorio raíz '{cleanRoot}'.");
+                    }
+
+                    LogDebug($"    [DEBUG MOVIMIENTO] Moviendo contenido desde '{extractedSourceDir}' hacia '{finalDestDir}'...");
+                    FileSystemHelper.MoveDirectoryContent(extractedSourceDir, finalDestDir);
+                    FileSystemHelper.SafeDeleteDirectory(tempExtractDir);
+                }
+                else
+                {
+                    string cleanBase = cleanBaseName.Trim('/', '\\', ' ');
+                    string uniqueName = ArchiveStructureHelper.GetUniqueDirectoryName(targetBaseDir, cleanBase);
+                    string finalDestDir = Path.Combine(targetBaseDir, uniqueName);
+
+                    if (string.Compare(uniqueName, cleanBase, StringComparison.OrdinalIgnoreCase) != 0)
+                    {
+                        Log($"    [RENOMBRADO] Carpeta '{cleanBase}' ya existe en destino. Renombrando a '{uniqueName}'.", LogLevel.Warning);
+                    }
+                    else
+                    {
+                        Log($"    Estructura: Creando carpeta contenedora '{cleanBase}'.");
+                    }
+
+                    LogDebug($"    [DEBUG MOVIMIENTO] Moviendo contenedor temporal '{tempExtractDir}' hacia '{finalDestDir}'...");
+                    FileSystemHelper.MoveDirectoryContent(tempExtractDir, finalDestDir);
+                }
+
+                return true;
+            }
+            catch (OperationCanceledException)
+            {
+                Log("    [CANCELADO] Extracción cancelada.", LogLevel.Warning);
+                FileSystemHelper.SafeDeleteDirectory(tempExtractDir);
+                throw;
+            }
+            catch (Exception ex)
+            {
+                Log($"    [ERROR] Falló la extracción del archivo: {ex.Message}", LogLevel.Error);
+                FileSystemHelper.SafeDeleteDirectory(tempExtractDir);
+                return false;
+            }
+            finally
+            {
+                int currentProcessed = Interlocked.Increment(ref _processedCount);
+                OnProgress?.Invoke(currentProcessed, totalArchives);
+
+                long overallExtracted = Interlocked.Read(ref _overallBytesExtracted);
+                long overallTotal = Interlocked.Read(ref _overallTotalBytes);
+                double overallPct = overallTotal > 0
+                    ? Math.Clamp((overallExtracted * 100.0) / overallTotal, 0.0, 100.0)
+                    : 100.0;
+
+                TriggerDetailedProgress(currentProcessed, totalArchives, string.Empty, 100.0, overallPct);
+            }
+        }
+
+        private void ThrottledProgressUpdate(int totalArchives, string currentArchiveName, long currentExtracted, long currentTotal)
+        {
+            long nowTicks = DateTime.UtcNow.Ticks;
+            long lastTicks = Interlocked.Read(ref _lastProgressTicks);
+
+            if (nowTicks - lastTicks > (50 * TimeSpan.TicksPerMillisecond))
+            {
+                Interlocked.Exchange(ref _lastProgressTicks, nowTicks);
+
+                double currentPct = currentTotal > 0
+                    ? Math.Clamp((currentExtracted * 100.0) / currentTotal, 0.0, 100.0)
+                    : 0.0;
+
+                long overallExtracted = Interlocked.Read(ref _overallBytesExtracted);
+                long overallTotal = Interlocked.Read(ref _overallTotalBytes);
+                double overallPct = overallTotal > 0
+                    ? Math.Clamp((overallExtracted * 100.0) / overallTotal, 0.0, 100.0)
+                    : 0.0;
+
+                int processed = Volatile.Read(ref _processedCount);
+                TriggerDetailedProgress(processed, totalArchives, currentArchiveName, currentPct, overallPct);
+            }
         }
 
         private void TriggerDetailedProgress(int processed, int total, string currentName, double currentPct, double overallPct)
@@ -635,14 +975,194 @@ namespace DescomprimirUI
                 OverallPercentage = overallPct
             });
         }
-    }
 
-    public class DecompressionProgressInfo
-    {
-        public int ProcessedArchivesCount { get; set; }
-        public int TotalArchivesCount { get; set; }
-        public string CurrentArchiveName { get; set; }
-        public double CurrentArchivePercentage { get; set; }
-        public double OverallPercentage { get; set; }
+        /// <summary>
+        /// Motor interno nativo C# (SharpCompress) con streaming por bloques (1 MB),
+        /// actualización de progreso continuo en tiempo real y monitor no bloqueante.
+        /// </summary>
+        private async Task<bool> ExtractInternalSharpCompressAsync(
+            string archive,
+            string pwd,
+            string tempExtractDir,
+            string canonicalTempDir,
+            int totalArchives,
+            string archiveName,
+            long currentArchiveTotalBytes,
+            CancellationToken ct)
+        {
+            long archiveBytesExtracted = 0;
+            long lastBytesSample = 0;
+            long lastActivityUtcTicks = DateTime.UtcNow.Ticks;
+
+            var readerOptions = new ReaderOptions { Password = pwd };
+
+            var extractionTask = Task.Run(() =>
+            {
+                using (var archiveObj = ArchiveFactory.OpenArchive(archive, readerOptions))
+                {
+                    byte[] buffer = new byte[1024 * 1024]; // Bloques de 1 MB para I/O de alto rendimiento
+
+                    foreach (var entry in archiveObj.Entries)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        _pauseEvent.Wait(ct);
+
+                        Interlocked.Exchange(ref lastActivityUtcTicks, DateTime.UtcNow.Ticks);
+
+                        if (entry.IsDirectory) continue;
+
+                        string relativeKey = entry.Key.Replace('/', Path.DirectorySeparatorChar);
+                        string destinationPath = Path.GetFullPath(Path.Combine(tempExtractDir, relativeKey));
+
+                        // Validación estricta anti-Zip Slip
+                        if (!destinationPath.StartsWith(canonicalTempDir + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                        {
+                            throw new System.Security.SecurityException($"Ruta insegura detectada dentro del archivo comprimido (Zip Slip Attack): '{entry.Key}'");
+                        }
+
+                        string parentDir = Path.GetDirectoryName(destinationPath);
+                        if (!string.IsNullOrEmpty(parentDir) && !Directory.Exists(parentDir))
+                        {
+                            Directory.CreateDirectory(parentDir);
+                        }
+
+                        if (entry.Size == 0)
+                        {
+                            using (File.Create(destinationPath)) { }
+                            continue;
+                        }
+
+                        using (var inStream = entry.OpenEntryStream())
+                        using (var outStream = new FileStream(destinationPath, FileMode.Create, FileAccess.Write, FileShare.None, 1024 * 1024))
+                        {
+                            int bytesRead;
+                            while ((bytesRead = inStream.Read(buffer, 0, buffer.Length)) > 0)
+                            {
+                                ct.ThrowIfCancellationRequested();
+                                _pauseEvent.Wait(ct);
+
+                                outStream.Write(buffer, 0, bytesRead);
+
+                                Interlocked.Add(ref archiveBytesExtracted, bytesRead);
+                                Interlocked.Add(ref _overallBytesExtracted, bytesRead);
+                                Interlocked.Exchange(ref lastActivityUtcTicks, DateTime.UtcNow.Ticks);
+
+                                ThrottledProgressUpdate(totalArchives, archiveName, Interlocked.Read(ref archiveBytesExtracted), currentArchiveTotalBytes);
+                            }
+                        }
+
+                        Interlocked.Exchange(ref lastActivityUtcTicks, DateTime.UtcNow.Ticks);
+                    }
+                }
+            }, ct);
+
+            // Monitor de progreso activo no bloqueante (Watchdog asíncrono)
+            try
+            {
+                while (!extractionTask.IsCompleted)
+                {
+                    var delayTask = Task.Delay(500, ct);
+                    await Task.WhenAny(extractionTask, delayTask);
+
+                    if (extractionTask.IsCompleted)
+                    {
+                        break;
+                    }
+
+                    if (IsPaused)
+                    {
+                        Interlocked.Exchange(ref lastActivityUtcTicks, DateTime.UtcNow.Ticks);
+                        continue;
+                    }
+
+                    long currentBytes = Interlocked.Read(ref archiveBytesExtracted);
+                    if (currentBytes > lastBytesSample)
+                    {
+                        lastBytesSample = currentBytes;
+                        Interlocked.Exchange(ref lastActivityUtcTicks, DateTime.UtcNow.Ticks);
+                    }
+                    else
+                    {
+                        long lastTicks = Interlocked.Read(ref lastActivityUtcTicks);
+                        long elapsedMs = (DateTime.UtcNow.Ticks - lastTicks) / TimeSpan.TicksPerMillisecond;
+                        if (elapsedMs >= 10000) // 10 segundos sin actividad en ningún byte
+                        {
+                            Interlocked.Add(ref _overallBytesExtracted, -Interlocked.Read(ref archiveBytesExtracted));
+                            throw new TimeoutException($"La extracción interna con SharpCompress se quedó congelada (inactiva durante {elapsedMs / 1000.0:F1}s).");
+                        }
+                    }
+                }
+
+                // Propagar excepciones si extractionTask falló
+                await extractionTask;
+                return true;
+            }
+            catch (Exception)
+            {
+                Interlocked.Add(ref _overallBytesExtracted, -Interlocked.Read(ref archiveBytesExtracted));
+                throw;
+            }
+        }
+
+        /// <summary>
+        /// Motor externo (7-Zip oficial) para formatos complejos, archivos sólidos y flujos con filtros avanzados.
+        /// </summary>
+        private async Task<bool> ExtractExternalSevenZipAsync(
+            string sevenZipBin,
+            string archive,
+            string pwd,
+            string tempExtractDir,
+            int totalArchives,
+            string archiveName,
+            long uncompressedSizeBytes,
+            long currentArchiveTotalBytes,
+            CancellationToken ct)
+        {
+            var pinfo = new ProcessStartInfo
+            {
+                FileName = sevenZipBin,
+                Arguments = string.IsNullOrEmpty(pwd)
+                    ? $"x \"{archive}\" -o\"{tempExtractDir}\" -y -bso0 -bsp0"
+                    : $"x \"{archive}\" -o\"{tempExtractDir}\" -p\"{pwd.Replace("\"", "\\\"")}\" -y -bso0 -bsp0",
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+
+            LogDebug($"    [DEBUG COMANDO 7Z] {pinfo.FileName} {pinfo.Arguments}");
+
+            using var process = new Process { StartInfo = pinfo };
+            process.Start();
+
+            using var reg = ct.Register(() =>
+            {
+                try { if (!process.HasExited) process.Kill(true); } catch { }
+            });
+
+            await process.WaitForExitAsync(ct);
+
+            LogDebug($"    [DEBUG RETORNO 7Z] Proceso finalizado con ExitCode = {process.ExitCode}");
+
+            if (process.ExitCode == 0)
+            {
+                long extractedBytes = 0;
+                try
+                {
+                    foreach (var f in Directory.EnumerateFiles(tempExtractDir, "*.*", SearchOption.AllDirectories))
+                    {
+                        extractedBytes += new FileInfo(f).Length;
+                    }
+                }
+                catch { }
+
+                if (extractedBytes == 0) extractedBytes = uncompressedSizeBytes;
+                Interlocked.Add(ref _overallBytesExtracted, extractedBytes);
+                ThrottledProgressUpdate(totalArchives, archiveName, extractedBytes, currentArchiveTotalBytes);
+                return true;
+            }
+
+            return false;
+        }
     }
 }

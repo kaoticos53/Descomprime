@@ -2,13 +2,14 @@
 .SYNOPSIS
     Script de descompresion recursiva inteligente para Windows usando 7-Zip.
 .DESCRIPTION
-    Este script busca archivos comprimidos (.zip, .rar, .7z, etc.) de forma recursiva.
+    Este script busca archivos comprimidos (.zip, .rar, .7z, etc.) de forma jerárquica y determinista.
     Comprueba el espacio libre en el disco de destino antes de extraer.
-    Si el archivo comprimido contiene una unica carpeta raiz, se extrae directamente
-    en el destino. De lo contrario, se crea una subcarpeta con el nombre del archivo.
-    Al finalizar con exito, mueve el archivo (y sus partes) a una carpeta llamada 'done'.
+    Si el archivo comprimido contiene una única carpeta raíz, se extrae directamente en el destino.
+    De lo contrario, se crea una subcarpeta con el nombre del archivo.
+    Preserva ficheros no comprimidos y desenvuelve subdirectorios redundantes únicos (Caso A).
+    Procesa de manera atómica unidades de trabajo de primer nivel y las traslada a '<origen>/_done/'.
 .PARAMETER SourceDir
-    Directorio de origen que se recorrera recursivamente. Por defecto es la carpeta actual.
+    Directorio de origen que se recorrerá recursivamente. Por defecto es la carpeta actual.
 .PARAMETER DestDir
     Directorio de destino donde se extraerán los archivos. Obligatorio.
 .PARAMETER BufferMB
@@ -18,7 +19,9 @@
 param (
     [string]$SourceDir = $PWD.Path,
     [string]$DestDir,
-    [int]$BufferMB = 50
+    [int]$BufferMB = 50,
+    [int]$MaxThreads = [Environment]::ProcessorCount,
+    [string[]]$PasswordList = @()
 )
 
 # --- CONFIGURACION Y PRERREQUISITOS ---
@@ -193,6 +196,29 @@ function Get-UniqueDirectoryName {
     return $uniqueName
 }
 
+# Obtiene un nombre de archivo único con sufijo numérico incremental
+function Get-UniqueFileName {
+    param (
+        [string]$BaseDir,
+        [string]$PreferredFileName
+    )
+    $targetPath = Join-Path $BaseDir $PreferredFileName
+    if (-not (Test-Path $targetPath)) {
+        return $PreferredFileName
+    }
+
+    $baseName = [System.IO.Path]::GetFileNameWithoutExtension($PreferredFileName)
+    $ext = [System.IO.Path]::GetExtension($PreferredFileName)
+
+    $counter = 1
+    $uniqueName = "${baseName}_$counter$ext"
+    while (Test-Path (Join-Path $BaseDir $uniqueName)) {
+        $counter++
+        $uniqueName = "${baseName}_$counter$ext"
+    }
+    return $uniqueName
+}
+
 # Mueve de forma robusta el contenido de un directorio a otro usando operaciones de archivo individuales
 function Move-DirectoryContent {
     param (
@@ -218,12 +244,52 @@ function Move-DirectoryContent {
     [System.IO.Directory]::Delete($Source, $true)
 }
 
+# Mueve un directorio completo resolviendo colisiones de forma segura
+function Move-DirectorySafely {
+    param (
+        [string]$SourceDir,
+        [string]$DestParentDir
+    )
+    if (-not (Test-Path $DestParentDir)) {
+        New-Item -ItemType Directory -Path $DestParentDir -Force | Out-Null
+    }
+
+    $folderName = [System.IO.Path]::GetFileName($SourceDir)
+    $uniqueName = Get-UniqueDirectoryName -BaseDir $DestParentDir -PreferredName $folderName
+    $targetPath = Join-Path $DestParentDir $uniqueName
+
+    try {
+        [System.IO.Directory]::Move($SourceDir, $targetPath)
+    } catch {
+        Move-DirectoryContent -Source $SourceDir -Destination $targetPath
+    }
+
+    return $targetPath
+}
+
+# Mueve un archivo a una carpeta de destino resolviendo colisiones de nombres
+function Move-FileSafely {
+    param (
+        [string]$SourceFilePath,
+        [string]$DestDirectoryPath
+    )
+    if (-not (Test-Path $DestDirectoryPath)) {
+        New-Item -ItemType Directory -Path $DestDirectoryPath -Force | Out-Null
+    }
+
+    $fileName = [System.IO.Path]::GetFileName($SourceFilePath)
+    $uniqueFileName = Get-UniqueFileName -BaseDir $DestDirectoryPath -PreferredFileName $fileName
+    $destFilePath = Join-Path $DestDirectoryPath $uniqueFileName
+
+    [System.IO.File]::Move($SourceFilePath, $destFilePath)
+    return $destFilePath
+}
+
 # Ejecuta 7-Zip para listar los archivos contenidos en el comprimido
 function Get-ArchiveItems {
     param (
         [string]$ArchivePath
     )
-    # Ejecutar 7z l -slt
     $pinfo = New-Object System.Diagnostics.ProcessStartInfo
     $pinfo.FileName = $SevenZipPath
     $pinfo.Arguments = 'l -slt "{0}"' -f $ArchivePath
@@ -241,7 +307,6 @@ function Get-ArchiveItems {
         throw "7-Zip devolvio codigo de error $($process.ExitCode) al leer el archivo '$ArchivePath'."
     }
 
-    # Separar la salida en lineas
     $lines = $output -split "`r?`n"
     $items = @()
     $currentItem = $null
@@ -277,8 +342,6 @@ function Get-ArchiveItems {
 }
 
 # Analiza la estructura de archivos dentro del comprimido
-# Retorna el nombre de la carpeta raiz si hay exactamente una sola carpeta raiz.
-# Retorna $null si hay multiples elementos raiz o si el unico elemento raiz es un archivo.
 function Get-ArchiveRootStructure {
     param (
         $Items
@@ -292,7 +355,6 @@ function Get-ArchiveRootStructure {
         $path = $item["Path"]
         if ([string]::IsNullOrEmpty($path)) { continue }
 
-        # Normalizar separadores a barra diagonal
         $normalizedPath = $path.Replace("\", "/")
         $parts = $normalizedPath.Split("/")
         $rootNames += $parts[0]
@@ -300,24 +362,21 @@ function Get-ArchiveRootStructure {
 
     $uniqueRoots = @($rootNames | Select-Object -Unique)
     if ($uniqueRoots.Count -ne 1) {
-        return $null # Multiples elementos en la raiz
+        return $null
     }
 
     $singleRoot = $uniqueRoots[0]
 
-    # Verificar si es una carpeta
     $isFolder = $false
     foreach ($item in $Items) {
         $path = $item["Path"]
         if ([string]::IsNullOrEmpty($path)) { continue }
         $normalizedPath = $path.Replace("\", "/")
 
-        # Si el elemento en si es un directorio con el nombre de la raiz
         if ($normalizedPath -eq $singleRoot -and $item["Folder"] -eq "+") {
             $isFolder = $true
             break
         }
-        # O si hay archivos dentro de ese nombre raiz (ej: "A/archivo.txt")
         if ($normalizedPath.StartsWith($singleRoot + "/")) {
             $isFolder = $true
             break
@@ -328,6 +387,76 @@ function Get-ArchiveRootStructure {
         return $singleRoot
     }
     return $null
+}
+
+# Planificación jerárquica y evaluación de unwrap (Caso A, B, C, D)
+function Plan-DirectoryHierarchy {
+    param (
+        [string]$CurrentSourceDir,
+        [string]$SourceRootDir,
+        [string]$DestRootDir,
+        [string]$CurrentRelativePath,
+        [System.Collections.Generic.List[PSObject]]$ArchivesToExtract,
+        [System.Collections.Generic.List[PSObject]]$FilesToCopy
+    )
+
+    $currentDirInfo = [System.IO.DirectoryInfo]::new($CurrentSourceDir)
+    if ($currentDirInfo.Name -eq "_done" -or $currentDirInfo.Name -eq "done" -or $currentDirInfo.Name.StartsWith("_temp_extract_")) {
+        return
+    }
+
+    $subDirs = @(Get-ChildItem -Path $CurrentSourceDir -Directory | Where-Object { $_.Name -ne "_done" -and $_.Name -ne "done" -and -not $_.Name.StartsWith("_temp_extract_") })
+    $allFiles = @(Get-ChildItem -Path $CurrentSourceDir -File)
+
+    $primaryArchives = @()
+    $secondaryArchives = @()
+    $regularFiles = @()
+
+    foreach ($file in $allFiles) {
+        $ext = $file.Extension.ToLower()
+        $isFirstVolume = $file.Name -match '\.7z\.001$'
+        if (($archiveExtensions -contains $ext -or $isFirstVolume) -and -not (Is-SecondaryPart $file)) {
+            $primaryArchives += $file
+        } elseif (Is-SecondaryPart $file) {
+            $secondaryArchives += $file
+        } else {
+            $regularFiles += $file
+        }
+    }
+
+    $isRoot = [string]::Equals([System.IO.Path]::GetFullPath($CurrentSourceDir), [System.IO.Path]::GetFullPath($SourceRootDir), [System.StringComparison]::OrdinalIgnoreCase)
+
+    # Caso A: Unwrap de subdirectorio único si no tiene ficheros propios
+    if (-not $isRoot -and $primaryArchives.Count -eq 0 -and $secondaryArchives.Count -eq 0 -and $regularFiles.Count -eq 0 -and $subDirs.Count -eq 1) {
+        $singleChild = $subDirs[0]
+        $childName = $singleChild.Name
+        $parentOfCurrent = [System.IO.Path]::GetDirectoryName($CurrentRelativePath)
+        $newRelative = if ([string]::IsNullOrEmpty($parentOfCurrent)) { $childName } else { [System.IO.Path]::Combine($parentOfCurrent, $childName) }
+
+        Plan-DirectoryHierarchy -CurrentSourceDir $singleChild.FullName -SourceRootDir $SourceRootDir -DestRootDir $DestRootDir -CurrentRelativePath $newRelative -ArchivesToExtract $ArchivesToExtract -FilesToCopy $FilesToCopy
+        return
+    }
+
+    $currentTargetDir = if ([string]::IsNullOrEmpty($CurrentRelativePath)) { $DestRootDir } else { [System.IO.Path]::Combine($DestRootDir, $CurrentRelativePath) }
+
+    foreach ($regFile in $regularFiles) {
+        $FilesToCopy.Add([PSCustomObject]@{
+            SourceFile = $regFile.FullName
+            TargetDir = $currentTargetDir
+        })
+    }
+
+    foreach ($arc in $primaryArchives) {
+        $ArchivesToExtract.Add([PSCustomObject]@{
+            Archive = $arc
+            TargetExtractDir = $currentTargetDir
+        })
+    }
+
+    foreach ($sub in $subDirs) {
+        $subRelative = if ([string]::IsNullOrEmpty($CurrentRelativePath)) { $sub.Name } else { [System.IO.Path]::Combine($CurrentRelativePath, $sub.Name) }
+        Plan-DirectoryHierarchy -CurrentSourceDir $sub.FullName -SourceRootDir $SourceRootDir -DestRootDir $DestRootDir -CurrentRelativePath $subRelative -ArchivesToExtract $ArchivesToExtract -FilesToCopy $FilesToCopy
+    }
 }
 
 # --- VALIDACION DE PARAMETROS ---
@@ -350,210 +479,261 @@ if (-not (Test-Path $SourceDir -PathType Container)) {
     exit 1
 }
 
-# Crear destino si no existe
 if (-not (Test-Path $DestDir)) {
     Write-Host "Creando el directorio de destino: $DestDir" -ForegroundColor Cyan
     New-Item -ItemType Directory -Path $DestDir -Force | Out-Null
 }
 
+$rootDoneDir = Join-Path $SourceDir "_done"
+
 Write-Host "=============================================" -ForegroundColor Green
-Write-Host "  INICIANDO PROCESO DE DESCOMPRESION" -ForegroundColor Green
-Write-Host "  Origen:  $SourceDir" -ForegroundColor White
-Write-Host "  Destino: $DestDir" -ForegroundColor White
+Write-Host "  INICIANDO DESCOMPRESION JERARQUICA TRANSACCIONAL" -ForegroundColor Green
+Write-Host "  Origen:      $SourceDir" -ForegroundColor White
+Write-Host "  Destino:     $DestDir" -ForegroundColor White
+Write-Host "  Carpeta Fin: $rootDoneDir" -ForegroundColor White
 Write-Host "=============================================" -ForegroundColor Green
 
-# --- BUSQUEDA Y PROCESAMIENTO ---
+$archiveExtensions = @(".zip", ".rar", ".7z", ".tar", ".gz", ".tgz", ".bz2", ".iso", ".xz")
 
-$archiveExtensions = @(".zip", ".rar", ".7z", ".tar", ".gz", ".tgz", ".bz2")
+# 1. Planificar Unidades de Trabajo de primer nivel
+$workUnits = [System.Collections.Generic.List[PSObject]]::new()
 
-# Obtener archivos elegibles
-$allFiles = Get-ChildItem -Path $SourceDir -File -Recurse
-$eligibleArchives = @()
+# Subdirectorios de primer nivel
+$firstLevelDirs = Get-ChildItem -Path $SourceDir -Directory | Where-Object { $_.Name -ne "_done" -and $_.Name -ne "done" -and -not $_.Name.StartsWith("_temp_extract_") }
+foreach ($dir in $firstLevelDirs) {
+    $unitArchives = [System.Collections.Generic.List[PSObject]]::new()
+    $unitFiles = [System.Collections.Generic.List[PSObject]]::new()
 
-foreach ($file in $allFiles) {
-    $ext = $file.Extension.ToLower()
-    
-    # Comprobar si el archivo está en alguna subcarpeta llamada 'done'
-    $isInDone = $false
-    $parent = $file.Directory
-    while ($parent -ne $null) {
-        if ($parent.Name -eq "done") {
-            $isInDone = $true
-            break
-        }
-        $parent = $parent.Parent
-    }
-    
-    if ($isInDone) {
-        continue
-    }
+    Plan-DirectoryHierarchy -CurrentSourceDir $dir.FullName -SourceRootDir $SourceDir -DestRootDir $DestDir -CurrentRelativePath $dir.Name -ArchivesToExtract $unitArchives -FilesToCopy $unitFiles
 
-    # El archivo es elegible si tiene una extensión permitida o es la primera parte de un 7z dividido (.7z.001)
-    $isFirstVolume = $file.Name -match '\.7z\.001$'
-    
-    if (($archiveExtensions -contains $ext -or $isFirstVolume) -and -not (Is-SecondaryPart $file)) {
-        $eligibleArchives += $file
+    if ($unitArchives.Count -gt 0 -or $unitFiles.Count -gt 0) {
+        $workUnits.Add([PSCustomObject]@{
+            Type = "RootDirectory"
+            RootSourcePath = $dir.FullName
+            Name = $dir.Name
+            Archives = $unitArchives
+            FilesToCopy = $unitFiles
+            RootArchiveParts = @()
+        })
     }
 }
 
-if ($eligibleArchives.Count -eq 0) {
-    Write-Host "No se encontraron archivos comprimidos para procesar." -ForegroundColor Yellow
+# Archivos comprimidos sueltos en el primer nivel
+$firstLevelFiles = Get-ChildItem -Path $SourceDir -File
+foreach ($file in $firstLevelFiles) {
+    $ext = $file.Extension.ToLower()
+    $isFirstVolume = $file.Name -match '\.7z\.001$'
+    if (($archiveExtensions -contains $ext -or $isFirstVolume) -and -not (Is-SecondaryPart $file)) {
+        $parts = Get-ArchiveParts $file
+        $unitArchives = [System.Collections.Generic.List[PSObject]]::new()
+        $unitArchives.Add([PSCustomObject]@{
+            Archive = $file
+            TargetExtractDir = $DestDir
+        })
+
+        $workUnits.Add([PSCustomObject]@{
+            Type = "RootArchive"
+            RootSourcePath = $file.FullName
+            Name = $file.Name
+            Archives = $unitArchives
+            FilesToCopy = [System.Collections.Generic.List[PSObject]]::new()
+            RootArchiveParts = $parts
+        })
+    }
+}
+
+if ($workUnits.Count -eq 0) {
+    Write-Host "No se encontraron archivos comprimidos ni carpetas para procesar." -ForegroundColor Yellow
     exit 0
 }
 
-Write-Host "Se encontraron $($eligibleArchives.Count) archivos comprimidos principales a procesar." -ForegroundColor Cyan
+Write-Host "Se encontraron $($workUnits.Count) unidad(es) de trabajo a procesar.`n" -ForegroundColor Cyan
 
-foreach ($archive in $eligibleArchives) {
-    Write-Host "`nProcesando: $($archive.FullName)" -ForegroundColor Cyan
-    
-    # 1. Obtener partes asociadas
-    $parts = Get-ArchiveParts $archive
-    if ($parts.Count -gt 1) {
-        Write-Host "  Detectado archivo multi-parte. Partes encontradas ($($parts.Count)):" -ForegroundColor DarkGray
-        foreach ($part in $parts) {
-            Write-Host "    - $($part.Name)" -ForegroundColor DarkGray
-        }
-    }
+# 2. Procesamiento por Unidad de Trabajo
+foreach ($unit in $workUnits) {
+    Write-Host "`n--- [UNIDAD DE TRABAJO] $($unit.Name) ($($unit.Type)) ---" -ForegroundColor Yellow
+    $unitSuccess = $true
 
-    # 2. Analizar el contenido del archivo con 7-Zip
-    try {
-        $items = Get-ArchiveItems $archive.FullName
-    } catch {
-        Write-Host "  [ERROR] No se pudo leer el archivo: $_" -ForegroundColor Red
-        continue
-    }
-
-    # 3. Calcular tamano uncompressed total
-    $totalUncompressedBytes = 0
-    foreach ($item in $items) {
-        if ($item.ContainsKey("Size") -and $item["Folder"] -ne "+") {
-            $itemSize = 0
-            if ([long]::TryParse($item["Size"], [ref]$itemSize)) {
-                $totalUncompressedBytes += $itemSize
+    # A. Copiar ficheros no comprimidos de esta unidad
+    if ($unit.FilesToCopy.Count -gt 0) {
+        Write-Host "  Preservando $($unit.FilesToCopy.Count) archivo(s) no comprimido(s)..." -ForegroundColor Cyan
+        foreach ($item in $unit.FilesToCopy) {
+            $targetDir = $item.TargetDir
+            if (-not (Test-Path $targetDir)) {
+                New-Item -ItemType Directory -Path $targetDir -Force | Out-Null
+            }
+            $targetFile = Join-Path $targetDir ([System.IO.Path]::GetFileName($item.SourceFile))
+            try {
+                Copy-Item -Path $item.SourceFile -Destination $targetFile -Force
+                Write-Host "    [COPIADO] '$([System.IO.Path]::GetFileName($item.SourceFile))' -> '$targetDir'" -ForegroundColor Gray
+            } catch {
+                $unitSuccess = $false
+                Write-Host "    [ERROR COPIA] '$([System.IO.Path]::GetFileName($item.SourceFile))': $_" -ForegroundColor Red
             }
         }
     }
 
-    $requiredSpaceBytes = $totalUncompressedBytes + ([long]$BufferMB * 1024 * 1024)
-    $freeSpaceBytes = Get-FreeSpace $DestDir
-
-    $sizeText = ""
-    if ($totalUncompressedBytes -ge 1GB) {
-        $sizeText = "$([Math]::Round($totalUncompressedBytes / 1GB, 2)) GB"
-    } elseif ($totalUncompressedBytes -ge 1MB) {
-        $sizeText = "$([Math]::Round($totalUncompressedBytes / 1MB, 2)) MB"
-    } elseif ($totalUncompressedBytes -ge 1KB) {
-        $sizeText = "$([Math]::Round($totalUncompressedBytes / 1KB, 2)) KB"
-    } else {
-        $sizeText = "$totalUncompressedBytes Bytes"
-    }
-
-    $freeSpaceMB = [Math]::Round($freeSpaceBytes / 1MB, 2)
-
-    Write-Host "  Contenido: $($items.Count) elementos ($sizeText aprox. descomprimidos)" -ForegroundColor Gray
-    Write-Host "  Espacio libre en destino: $freeSpaceMB MB" -ForegroundColor Gray
-
-    # 4. Comprobar espacio en disco
-    if ($freeSpaceBytes -lt $requiredSpaceBytes) {
-        Write-Host "  [CRITICO] Espacio en disco insuficiente en el destino." -ForegroundColor Red
-        Write-Host "  Requerido (incluyendo buffer de $BufferMB MB): $([Math]::Round($requiredSpaceBytes / 1MB, 2)) MB" -ForegroundColor Red
-        Write-Host "  Disponible: $freeSpaceMB MB" -ForegroundColor Red
-        Write-Host "  La ejecucion se detiene para evitar errores." -ForegroundColor Red
-        Write-Host "=============================================" -ForegroundColor Red
-        exit 1
-    }
-
-    # 5. Determinar nombres de destino y extraer temporalmente
-    $cleanBaseName = Get-CleanArchiveBaseName $archive
-    $singleRootFolder = Get-ArchiveRootStructure $items
-    
-    # Crear un directorio temporal unico en la carpeta destino
-    $tempDirName = "temp_extract_$([guid]::NewGuid().Guid)"
-    $tempExtractDir = Join-Path $DestDir $tempDirName
-    New-Item -ItemType Directory -Path $tempExtractDir -Force | Out-Null
-
-    # 6. Ejecutar extraccion con 7z en el directorio temporal
-    Write-Host "  Extrayendo..." -ForegroundColor Gray
-    $pinfo = New-Object System.Diagnostics.ProcessStartInfo
-    $pinfo.FileName = $SevenZipPath
-    $pinfo.Arguments = 'x "{0}" -o"{1}" -y' -f $archive.FullName, $tempExtractDir
-    $pinfo.RedirectStandardOutput = $true
-    $pinfo.UseShellExecute = $false
-    $pinfo.CreateNoWindow = $true
-
-    $process = New-Object System.Diagnostics.Process
-    $process.StartInfo = $pinfo
-    
-    $startTime = Get-Date
-    $process.Start() | Out-Null
-    $process.WaitForExit()
-    $endTime = Get-Date
-    
-    if ($process.ExitCode -eq 0) {
-        $duration = [Math]::Round(($endTime - $startTime).TotalSeconds, 2)
-        Write-Host "  [EXITO] Extraccion completada con exito en $duration segundos." -ForegroundColor Green
+    # B. Extraer comprimidos de esta unidad
+    foreach ($entry in $unit.Archives) {
+        $archive = $entry.Archive
+        $targetBaseDir = $entry.TargetExtractDir
+        Write-Host "  Extrayendo: $($archive.Name) -> Destino: $targetBaseDir" -ForegroundColor Cyan
         
-        # 7. Mover el contenido temporal a su destino definitivo renombrando si ya existe
-        if ($singleRootFolder -ne $null) {
-            # Estructura de carpeta raiz unica (ej: temp_extract/my_root)
-            $extractedSourceDir = Join-Path $tempExtractDir $singleRootFolder
-            
-            # Obtener un nombre unico para esa carpeta en DestDir
-            $uniqueName = Get-UniqueDirectoryName -BaseDir $DestDir -PreferredName $singleRootFolder
-            $finalDestDir = Join-Path $DestDir $uniqueName
-            
-            if ($uniqueName -ne $singleRootFolder) {
-                Write-Host "  [RENOMBRADO] La carpeta '$singleRootFolder' ya existe. Renombrando a '$uniqueName'." -ForegroundColor Yellow
+        $parts = Get-ArchiveParts $archive
+
+        try {
+            $items = Get-ArchiveItems $archive.FullName
+        } catch {
+            Write-Host "    [ERROR] No se pudo leer el archivo: $_" -ForegroundColor Red
+            $unitSuccess = $false
+            continue
+        }
+
+        $totalUncompressedBytes = 0
+        foreach ($item in $items) {
+            if ($item.ContainsKey("Size") -and $item["Folder"] -ne "+") {
+                $itemSize = 0
+                if ([long]::TryParse($item["Size"], [ref]$itemSize)) {
+                    $totalUncompressedBytes += $itemSize
+                }
+            }
+        }
+
+        $requiredSpaceBytes = $totalUncompressedBytes + ([long]$BufferMB * 1024 * 1024)
+        $freeSpaceBytes = Get-FreeSpace $targetBaseDir
+
+        if ($freeSpaceBytes -lt $requiredSpaceBytes) {
+            Write-Host "    [CRITICO] Espacio en disco insuficiente en el destino." -ForegroundColor Red
+            $unitSuccess = $false
+            break
+        }
+
+        $cleanBaseName = Get-CleanArchiveBaseName $archive
+        $singleRootFolder = Get-ArchiveRootStructure $items
+        
+        $tempDirName = "_temp_extract_$([guid]::NewGuid().Guid)"
+        $tempExtractDir = Join-Path $targetBaseDir $tempDirName
+        New-Item -ItemType Directory -Path $tempExtractDir -Force | Out-Null
+
+        $candidates = @($null)
+        if ($PasswordList -ne $null -and $PasswordList.Count -gt 0) {
+            $candidates += $PasswordList
+        }
+
+        $successfulPassword = $null
+        $extractionSuccess = $false
+        $duration = 0
+
+        foreach ($pwd in $candidates) {
+            if (Test-Path $tempExtractDir) {
+                [System.IO.Directory]::Delete($tempExtractDir, $true)
+            }
+            New-Item -ItemType Directory -Path $tempExtractDir -Force | Out-Null
+
+            $pinfo = New-Object System.Diagnostics.ProcessStartInfo
+            $pinfo.FileName = $SevenZipPath
+            if ($pwd -ne $null) {
+                $escapedPwd = $pwd.Replace('"', '\"')
+                $pinfo.Arguments = 'x "{0}" -o"{1}" -p"{2}" -y' -f $archive.FullName, $tempExtractDir, $escapedPwd
             } else {
-                Write-Host "  Estructura: Usando la carpeta raiz '$singleRootFolder'." -ForegroundColor DarkYellow
+                $pinfo.Arguments = 'x "{0}" -o"{1}" -y' -f $archive.FullName, $tempExtractDir
+            }
+            $pinfo.RedirectStandardOutput = $true
+            $pinfo.UseShellExecute = $false
+            $pinfo.CreateNoWindow = $true
+
+            $process = New-Object System.Diagnostics.Process
+            $process.StartInfo = $pinfo
+            
+            $startTime = Get-Date
+            $process.Start() | Out-Null
+            $process.WaitForExit()
+            $endTime = Get-Date
+
+            if ($process.ExitCode -eq 0) {
+                $successfulPassword = $pwd
+                $extractionSuccess = $true
+                $duration = [Math]::Round(($endTime - $startTime).TotalSeconds, 2)
+                break
+            }
+        }
+        
+        if ($extractionSuccess) {
+            Write-Host "    [EXITO] Extraccion completada en $duration seg." -ForegroundColor Green
+
+            if (-not (Test-Path $targetBaseDir)) {
+                New-Item -ItemType Directory -Path $targetBaseDir -Force | Out-Null
             }
             
-            # Mover la carpeta extraida al destino final
-            Move-DirectoryContent -Source $extractedSourceDir -Destination $finalDestDir
-            
-            # Limpiar la carpeta temporal vacia
-            [System.IO.Directory]::Delete($tempExtractDir, $true)
+            if ($singleRootFolder -ne $null) {
+                $cleanRoot = $singleRootFolder.Trim('/', '\', ' ')
+                $extractedSourceDir = Join-Path $tempExtractDir $cleanRoot
+                
+                if (Test-Path $extractedSourceDir) {
+                    $uniqueName = Get-UniqueDirectoryName -BaseDir $targetBaseDir -PreferredName $cleanRoot
+                    $finalDestDir = Join-Path $targetBaseDir $uniqueName
+                    
+                    if ($uniqueName -ne $cleanRoot) {
+                        Write-Host "    [RENOMBRADO] La carpeta '$cleanRoot' ya existe. Renombrando a '$uniqueName'." -ForegroundColor Yellow
+                    }
+                    
+                    Move-DirectoryContent -Source $extractedSourceDir -Destination $finalDestDir
+                    [System.IO.Directory]::Delete($tempExtractDir, $true)
+                } else {
+                    $cleanBase = $cleanBaseName.Trim('/', '\', ' ')
+                    $uniqueName = Get-UniqueDirectoryName -BaseDir $targetBaseDir -PreferredName $cleanBase
+                    $finalDestDir = Join-Path $targetBaseDir $uniqueName
+                    
+                    if ($uniqueName -ne $cleanBase) {
+                        Write-Host "    [RENOMBRADO] La carpeta '$cleanBase' ya existe. Renombrando a '$uniqueName'." -ForegroundColor Yellow
+                    }
+                    
+                    Move-DirectoryContent -Source $tempExtractDir -Destination $finalDestDir
+                }
+            } else {
+                $cleanBase = $cleanBaseName.Trim('/', '\', ' ')
+                $uniqueName = Get-UniqueDirectoryName -BaseDir $targetBaseDir -PreferredName $cleanBase
+                $finalDestDir = Join-Path $targetBaseDir $uniqueName
+                
+                if ($uniqueName -ne $cleanBase) {
+                    Write-Host "    [RENOMBRADO] La carpeta '$cleanBase' ya existe. Renombrando a '$uniqueName'." -ForegroundColor Yellow
+                }
+                
+                Move-DirectoryContent -Source $tempExtractDir -Destination $finalDestDir
+            }
         } else {
-            # Multiples elementos en la raiz
-            $uniqueName = Get-UniqueDirectoryName -BaseDir $DestDir -PreferredName $cleanBaseName
-            $finalDestDir = Join-Path $DestDir $uniqueName
-            
-            if ($uniqueName -ne $cleanBaseName) {
-                Write-Host "  [RENOMBRADO] La carpeta '$cleanBaseName' ya existe. Renombrando a '$uniqueName'." -ForegroundColor Yellow
-            } else {
-                Write-Host "  Estructura: Creando la carpeta '$cleanBaseName'." -ForegroundColor DarkYellow
+            $unitSuccess = $false
+            Write-Host "    [ERROR] La extraccion de '$($archive.Name)' fallo." -ForegroundColor Red
+            if (Test-Path $tempExtractDir) {
+                [System.IO.Directory]::Delete($tempExtractDir, $true)
             }
-            
-            # Mover la carpeta temporal completa al destino final con su nuevo nombre
-            Move-DirectoryContent -Source $tempExtractDir -Destination $finalDestDir
         }
-        
-        # 8. Mover a la carpeta 'done' local
-        $doneFolder = Join-Path $archive.DirectoryName "done"
-        if (-not (Test-Path $doneFolder)) {
-            New-Item -ItemType Directory -Path $doneFolder -Force | Out-Null
+    }
+
+    # C. Transacción de Finalización (Movimiento a _done)
+    if ($unitSuccess) {
+        if (-not (Test-Path $rootDoneDir)) {
+            New-Item -ItemType Directory -Path $rootDoneDir -Force | Out-Null
         }
-        
-        foreach ($part in $parts) {
-            $destPartPath = Join-Path $doneFolder $part.Name
-            
-            # En caso de que ya exista un archivo homonimo en 'done', se elimina/sobreescribe para evitar colisiones
-            if (Test-Path $destPartPath) {
-                [System.IO.File]::Delete($destPartPath)
+
+        if ($unit.Type -eq "RootArchive") {
+            foreach ($part in $unit.RootArchiveParts) {
+                if (Test-Path $part.FullName) {
+                    $movedPath = Move-FileSafely -SourceFilePath $part.FullName -DestDirectoryPath $rootDoneDir
+                    Write-Host "  [FINALIZADO] '$($part.Name)' movido a '_done/'." -ForegroundColor DarkGray
+                }
             }
-            
-            Write-Host "  Moviendo '$($part.Name)' a 'done'..." -ForegroundColor DarkGray
-            [System.IO.File]::Move($part.FullName, $destPartPath)
+        } elseif ($unit.Type -eq "RootDirectory") {
+            if (Test-Path $unit.RootSourcePath) {
+                $movedDir = Move-DirectorySafely -SourceDir $unit.RootSourcePath -DestParentDir $rootDoneDir
+                Write-Host "  [FINALIZADO] Carpeta '$($unit.Name)' movida integramente a '_done/'." -ForegroundColor Green
+            }
         }
     } else {
-        Write-Host "  [ERROR] La extraccion fallo. 7-Zip codigo de salida: $($process.ExitCode)" -ForegroundColor Red
-        # Limpiar carpeta temporal si la extraccion fallo
-        if (Test-Path $tempExtractDir) {
-            [System.IO.Directory]::Delete($tempExtractDir, $true)
-        }
+        Write-Host "  [TRANSACCION CANCELADA] No se movera '$($unit.Name)' a '_done/' debido a errores. El contenido original permanece intacto." -ForegroundColor Yellow
     }
 }
 
 Write-Host "`n=============================================" -ForegroundColor Green
-Write-Host "  PROCESO COMPLETADO" -ForegroundColor Green
+Write-Host "  PROCESO COMPLETADO CON EXITO" -ForegroundColor Green
 Write-Host "=============================================" -ForegroundColor Green
