@@ -282,10 +282,13 @@ namespace DescomprimirUI
                 Font = new Font("Segoe UI", 9.5F),
                 Margin = new Padding(0, 0, 0, 4)
             };
-            cmbLogLevel.Items.Add("Completo / Detallado (todos los eventos y pasos)");
-            cmbLogLevel.Items.Add("Resumen por fichero (tamaño, resultado y tiempo)");
-            cmbLogLevel.Items.Add("Advertencias y Errores únicamente");
-            cmbLogLevel.Items.Add("Solo Errores críticos");
+#if DEBUG
+            cmbLogLevel.Items.Add(new LogLevelItem(AppLogLevel.Debug, "🐞 Depuración / Debug (rutas internas, comandos 7z, streams y tiempos)"));
+#endif
+            cmbLogLevel.Items.Add(new LogLevelItem(AppLogLevel.Verbose, "Completo / Detallado (todos los eventos y pasos)"));
+            cmbLogLevel.Items.Add(new LogLevelItem(AppLogLevel.Summary, "Resumen por fichero (tamaño, resultado y tiempo)"));
+            cmbLogLevel.Items.Add(new LogLevelItem(AppLogLevel.WarningsAndErrors, "Advertencias y Errores únicamente"));
+            cmbLogLevel.Items.Add(new LogLevelItem(AppLogLevel.ErrorsOnly, "Solo Errores críticos"));
 
             tblLogs.Controls.Add(lblLogHelp, 0, 0);
             tblLogs.Controls.Add(cmbLogLevel, 0, 1);
@@ -548,7 +551,17 @@ namespace DescomprimirUI
                     break;
             }
 
-            cmbLogLevel.SelectedIndex = Math.Clamp((int)settings.LogLevel, 0, cmbLogLevel.Items.Count - 1);
+            int matchIdx = -1;
+            for (int i = 0; i < cmbLogLevel.Items.Count; i++)
+            {
+                if (cmbLogLevel.Items[i] is LogLevelItem item && item.Level == settings.LogLevel)
+                {
+                    matchIdx = i;
+                    break;
+                }
+            }
+            cmbLogLevel.SelectedIndex = matchIdx >= 0 ? matchIdx : 0;
+
             numDefaultBuffer.Value = Math.Clamp(settings.DefaultBufferMB, (int)numDefaultBuffer.Minimum, (int)numDefaultBuffer.Maximum);
             swRememberFolders.Checked = settings.RememberLastFolders;
             swAutoScroll.Checked = settings.AutoScrollLogs;
@@ -574,7 +587,15 @@ namespace DescomprimirUI
             else if (rbThemeLight.Checked) settings.Theme = AppTheme.Light;
             else settings.Theme = AppTheme.System;
 
-            settings.LogLevel = (AppLogLevel)cmbLogLevel.SelectedIndex;
+            if (cmbLogLevel.SelectedItem is LogLevelItem selectedLogLevel)
+            {
+                settings.LogLevel = selectedLogLevel.Level;
+            }
+            else
+            {
+                settings.LogLevel = AppLogLevel.Verbose;
+            }
+
             settings.DefaultBufferMB = (int)numDefaultBuffer.Value;
             settings.RememberLastFolders = swRememberFolders.Checked;
             settings.AutoScrollLogs = swAutoScroll.Checked;
@@ -604,7 +625,17 @@ namespace DescomprimirUI
                 rbThemeLight.Checked = def.Theme == AppTheme.Light;
                 rbThemeSystem.Checked = def.Theme == AppTheme.System;
 
-                cmbLogLevel.SelectedIndex = (int)def.LogLevel;
+                int defIdx = -1;
+                for (int i = 0; i < cmbLogLevel.Items.Count; i++)
+                {
+                    if (cmbLogLevel.Items[i] is LogLevelItem item && item.Level == def.LogLevel)
+                    {
+                        defIdx = i;
+                        break;
+                    }
+                }
+                cmbLogLevel.SelectedIndex = defIdx >= 0 ? defIdx : 0;
+
                 numDefaultBuffer.Value = def.DefaultBufferMB;
                 swRememberFolders.Checked = def.RememberLastFolders;
                 swAutoScroll.Checked = def.AutoScrollLogs;
@@ -705,6 +736,20 @@ namespace DescomprimirUI
                     ApplyThemeRecursive(c, colors);
                 }
             }
+        }
+
+        private sealed class LogLevelItem
+        {
+            public AppLogLevel Level { get; }
+            public string DisplayText { get; }
+
+            public LogLevelItem(AppLogLevel level, string displayText)
+            {
+                Level = level;
+                DisplayText = displayText;
+            }
+
+            public override string ToString() => DisplayText;
         }
     }
 }

@@ -919,6 +919,9 @@ namespace DescomprimirUI
                 Color color = txtLog.ForeColor;
                 switch (item.Level)
                 {
+                    case LogLevel.Debug:
+                        color = Color.FromArgb(192, 132, 252); // Violeta/Púrpura Fluent
+                        break;
                     case LogLevel.Info:
                         color = txtLog.ForeColor;
                         break;

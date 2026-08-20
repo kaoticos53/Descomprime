@@ -5,6 +5,7 @@ namespace DescomprimirUI.Models
     /// </summary>
     public enum LogLevel
     {
+        Debug,
         Info,
         Warning,
         Error,

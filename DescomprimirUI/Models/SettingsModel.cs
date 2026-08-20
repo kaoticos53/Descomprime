@@ -12,10 +12,11 @@ namespace DescomprimirUI.Models
 
     public enum AppLogLevel
     {
-        Verbose = 0,            // Completo: Muestra todo el detalle del proceso
-        Summary = 1,            // Resumen: Muestra encabezados y resultado por fichero con tamaño y duración
-        WarningsAndErrors = 2,  // Advertencias y Errores
-        ErrorsOnly = 3          // Solo Errores
+        Debug = 0,              // Depuración: Registro ultra-detallado (rutas internas, comandos 7z, streams, argumentos y tiempos)
+        Verbose = 1,            // Completo: Muestra todo el detalle estándar del proceso
+        Summary = 2,            // Resumen: Muestra encabezados y resultado por fichero con tamaño y duración
+        WarningsAndErrors = 3,  // Advertencias y Errores
+        ErrorsOnly = 4          // Solo Errores
     }
 
     public class AppSettings

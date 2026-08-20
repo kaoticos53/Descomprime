@@ -2,6 +2,7 @@ using System;
 using System.Buffers;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Threading;
@@ -47,7 +48,8 @@ namespace DescomprimirUI
         public enum WorkUnitType
         {
             RootArchive,
-            RootDirectory
+            RootDirectory,
+            LooseFile
         }
 
         public class WorkUnit
@@ -100,8 +102,14 @@ namespace DescomprimirUI
         {
             switch (ConfiguredLogLevel)
             {
-                case AppLogLevel.Verbose:
+                case AppLogLevel.Debug:
                     OnLog?.Invoke(message, level);
+                    break;
+                case AppLogLevel.Verbose:
+                    if (level != LogLevel.Debug)
+                    {
+                        OnLog?.Invoke(message, level);
+                    }
                     break;
                 case AppLogLevel.Summary:
                     if (level == LogLevel.Success || level == LogLevel.Error || level == LogLevel.Header || level == LogLevel.Warning)
@@ -124,9 +132,68 @@ namespace DescomprimirUI
             }
         }
 
+        /// <summary>
+        /// Emite un mensaje de depuración técnica ultra-detallado.
+        /// Mediante [Conditional("DEBUG")], el compilador de C# elimina por completo
+        /// todas las llamadas e interpolaciones en la compilación de Producción / Release.
+        /// </summary>
+        [Conditional("DEBUG")]
+        private void LogDebug(string message)
+        {
+            if (ConfiguredLogLevel == AppLogLevel.Debug)
+            {
+                OnLog?.Invoke(message, LogLevel.Debug);
+            }
+        }
+
         public ulong GetFreeSpaceBytes(string path)
         {
             return DiskSpaceHelper.GetFreeSpaceBytes(path);
+        }
+
+        private static string _cachedSevenZipPath;
+        private static bool _sevenZipPathChecked;
+
+        public static string GetSevenZipBinaryPath()
+        {
+            if (_sevenZipPathChecked) return _cachedSevenZipPath;
+
+            string default64 = @"C:\Program Files\7-Zip\7z.exe";
+            if (File.Exists(default64))
+            {
+                _cachedSevenZipPath = default64;
+                _sevenZipPathChecked = true;
+                return _cachedSevenZipPath;
+            }
+
+            string default32 = @"C:\Program Files (x86)\7-Zip\7z.exe";
+            if (File.Exists(default32))
+            {
+                _cachedSevenZipPath = default32;
+                _sevenZipPathChecked = true;
+                return _cachedSevenZipPath;
+            }
+
+            try
+            {
+                var pathEnv = Environment.GetEnvironmentVariable("PATH");
+                if (!string.IsNullOrEmpty(pathEnv))
+                {
+                    foreach (var p in pathEnv.Split(';', StringSplitOptions.RemoveEmptyEntries))
+                    {
+                        string candidate = Path.Combine(p.Trim(), "7z.exe");
+                        if (File.Exists(candidate))
+                        {
+                            _cachedSevenZipPath = candidate;
+                            break;
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            _sevenZipPathChecked = true;
+            return _cachedSevenZipPath;
         }
 
         private (List<ArchiveItemInfo> Items, string WorkingPassword) GetArchiveItems(string archivePath)
@@ -287,6 +354,8 @@ namespace DescomprimirUI
                 ? destRootDir
                 : Path.Combine(destRootDir, currentRelativePath);
 
+            LogDebug($"    [DEBUG EXPLORACIÓN] Carpeta: '{currentSourceDir}' -> {primaryArchives.Count} primarios, {secondaryArchives.Count} secundarios, {regularFiles.Count} regulares, {subDirs.Count} subcarpetas (Destino: '{currentTargetDir}').");
+
             // Ficheros regulares no comprimidos (Caso C)
             foreach (var regFile in regularFiles)
             {
@@ -347,84 +416,109 @@ namespace DescomprimirUI
                 if (unit.Archives.Count > 0 || unit.FilesToCopy.Count > 0)
                 {
                     units.Add(unit);
+                    LogDebug($"  [DEBUG UNIDAD] Planificada subcarpeta '{unit.Name}': {unit.Archives.Count} comprimidos, {unit.FilesToCopy.Count} ficheros a copiar.");
                 }
             }
 
-            // 2. Archivos sueltos en el primer nivel (<origen>)
-            var firstLevelFiles = Directory.GetFiles(sourceRootDir);
-            foreach (var file in firstLevelFiles)
+            // 2. Archivos sueltos en la raíz de <origen>
+            var rootFiles = Directory.GetFiles(sourceRootDir);
+            var rootPrimaryArchives = new List<string>();
+            var rootSecondaryArchives = new List<string>();
+            var rootRegularFiles = new List<string>();
+
+            foreach (var f in rootFiles)
             {
-                ct.ThrowIfCancellationRequested();
-
-                if (MultiVolumeArchiveHelper.IsSupportedPrimaryArchive(file))
+                if (MultiVolumeArchiveHelper.IsSupportedPrimaryArchive(f))
                 {
-                    var parts = MultiVolumeArchiveHelper.FindAllParts(file);
-                    var unit = new WorkUnit
-                    {
-                        Type = WorkUnitType.RootArchive,
-                        RootSourcePath = file,
-                        Name = Path.GetFileName(file),
-                        RootArchiveParts = parts
-                    };
-
-                    unit.Archives.Add(new ArchiveScanContext
-                    {
-                        ArchivePath = file,
-                        ArchiveName = Path.GetFileName(file),
-                        TargetExtractDir = destRootDir,
-                        Parts = parts,
-                        CleanBaseName = MultiVolumeArchiveHelper.GetCleanArchiveBaseName(file)
-                    });
-
-                    units.Add(unit);
+                    rootPrimaryArchives.Add(f);
                 }
+                else if (MultiVolumeArchiveHelper.IsSecondaryPart(f))
+                {
+                    rootSecondaryArchives.Add(f);
+                }
+                else
+                {
+                    rootRegularFiles.Add(f);
+                }
+            }
+
+            foreach (var regFile in rootRegularFiles)
+            {
+                var unit = new WorkUnit
+                {
+                    Type = WorkUnitType.LooseFile,
+                    RootSourcePath = regFile,
+                    Name = Path.GetFileName(regFile)
+                };
+                unit.FilesToCopy.Add((regFile, destRootDir));
+                units.Add(unit);
+                LogDebug($"  [DEBUG UNIDAD] Planificado fichero suelto '{unit.Name}'.");
+            }
+
+            foreach (var arc in rootPrimaryArchives)
+            {
+                var parts = MultiVolumeArchiveHelper.FindAllParts(arc);
+                var unit = new WorkUnit
+                {
+                    Type = WorkUnitType.RootArchive,
+                    RootSourcePath = arc,
+                    Name = Path.GetFileName(arc),
+                    RootArchiveParts = parts
+                };
+                unit.Archives.Add(new ArchiveScanContext
+                {
+                    ArchivePath = arc,
+                    ArchiveName = Path.GetFileName(arc),
+                    TargetExtractDir = destRootDir,
+                    Parts = parts,
+                    CleanBaseName = MultiVolumeArchiveHelper.GetCleanArchiveBaseName(arc)
+                });
+                units.Add(unit);
+                LogDebug($"  [DEBUG UNIDAD] Planificado archivo comprimido '{unit.Name}' (Partes: {parts.Count}).");
             }
 
             return units;
         }
 
-        public async Task RunDecompressionAsync(string sourceDir, string destDir, int bufferMb, CancellationToken cancellationToken)
+        public async Task RunDecompressionAsync(
+            string sourceDir,
+            string destDir,
+            int bufferMb = 50,
+            CancellationToken cancellationToken = default)
         {
-            _pauseEvent.Set();
-            IsPaused = false;
-            OnPauseStateChanged?.Invoke(false);
-
-            if (!Directory.Exists(sourceDir))
+            if (string.IsNullOrWhiteSpace(sourceDir) || !Directory.Exists(sourceDir))
             {
-                Log($"El directorio de origen '{sourceDir}' no existe.", LogLevel.Error);
-                return;
+                throw new DirectoryNotFoundException($"El directorio de origen '{sourceDir}' no existe.");
             }
 
-            if (!Directory.Exists(destDir))
+            if (string.IsNullOrWhiteSpace(destDir))
             {
-                Log($"Creando directorio de destino: {destDir}", LogLevel.Info);
-                Directory.CreateDirectory(destDir);
+                throw new ArgumentException("El directorio de destino no puede estar vacío.", nameof(destDir));
             }
 
-            int concurrency = MaxDegreeOfParallelism > 0
-                ? MaxDegreeOfParallelism
-                : Math.Clamp(Environment.ProcessorCount, 1, 16);
+            string rootDoneDir = Path.Combine(sourceDir, "_done");
 
             Log("=============================================", LogLevel.Header);
             Log("  INICIANDO DESCOMPRESION JERARQUICA TRANSACCIONAL", LogLevel.Header);
             Log($"  Origen:      {sourceDir}", LogLevel.Info);
             Log($"  Destino:     {destDir}", LogLevel.Info);
-            Log($"  Carpeta Fin: {Path.Combine(sourceDir, "_done")}", LogLevel.Info);
+            Log($"  Carpeta Fin: {rootDoneDir}", LogLevel.Info);
+
+            int concurrency = MaxDegreeOfParallelism > 0 ? MaxDegreeOfParallelism : Environment.ProcessorCount;
             Log($"  Paralelismo: {concurrency} hilos de CPU", LogLevel.Info);
-            Log("=============================================", LogLevel.Header);
+            string sevenZipDetected = GetSevenZipBinaryPath();
+            LogDebug($"  [DEBUG MOTOR] 7-Zip nativo: {(string.IsNullOrEmpty(sevenZipDetected) ? "No instalado (usando SharpCompress C#)" : sevenZipDetected)}");
+            Log("=============================================\n", LogLevel.Header);
 
-            string rootDoneDir = Path.Combine(sourceDir, "_done");
-
-            // 1. Planificar unidades de trabajo atómicas
+            // 1. Planificación de Unidades de Trabajo
             var workUnits = PlanWorkUnits(sourceDir, destDir, cancellationToken);
-
             var allArchives = workUnits.SelectMany(u => u.Archives).ToList();
             var allFilesToCopy = workUnits.SelectMany(u => u.FilesToCopy).ToList();
-
             int totalArchives = allArchives.Count;
-            if (totalArchives == 0 && allFilesToCopy.Count == 0)
+
+            if (workUnits.Count == 0)
             {
-                Log("No se encontraron archivos comprimidos ni carpetas para procesar.", LogLevel.Warning);
+                Log("No se encontraron archivos comprimidos ni ficheros para procesar en el directorio de origen.", LogLevel.Warning);
                 return;
             }
 
@@ -459,6 +553,8 @@ namespace DescomprimirUI
                 context.WorkingPassword = knownPwd;
                 context.SingleRootFolder = ArchiveStructureHelper.DetectSingleRootFolder(items);
                 context.UncompressedSizeBytes = estBytes;
+
+                LogDebug($"  [DEBUG PRE-SCAN] '{context.ArchiveName}': {items?.Count ?? 0} entradas, tamaño est.={estBytes:N0} bytes, singleRoot='{context.SingleRootFolder ?? "(ninguno)"}'.");
 
                 return ValueTask.CompletedTask;
             });
@@ -520,20 +616,25 @@ namespace DescomprimirUI
                 {
                     try
                     {
-                        if (!Directory.Exists(rootDoneDir))
-                        {
-                            Directory.CreateDirectory(rootDoneDir);
-                        }
-
                         if (unit.Type == WorkUnitType.RootArchive)
                         {
-                            foreach (var part in unit.RootArchiveParts)
+                            foreach (var partPath in unit.RootArchiveParts)
                             {
-                                if (File.Exists(part))
+                                if (File.Exists(partPath))
                                 {
-                                    string movedPath = FileSystemHelper.MoveFileSafely(part, rootDoneDir);
-                                    Log($"  [FINALIZADO] '{Path.GetFileName(part)}' movido a '_done/'.", LogLevel.Info);
+                                    string movedPath = FileSystemHelper.MoveFileSafely(partPath, rootDoneDir, overwrite: false);
+                                    Log($"  [FINALIZADO] '{Path.GetFileName(partPath)}' movido a '_done/'.", LogLevel.Success);
+                                    LogDebug($"    [DEBUG TRANSACCIÓN] Archivo movido a: '{movedPath}'");
                                 }
+                            }
+                        }
+                        else if (unit.Type == WorkUnitType.LooseFile)
+                        {
+                            if (File.Exists(unit.RootSourcePath))
+                            {
+                                string movedPath = FileSystemHelper.MoveFileSafely(unit.RootSourcePath, rootDoneDir, overwrite: false);
+                                Log($"  [FINALIZADO] '{Path.GetFileName(unit.RootSourcePath)}' movido a '_done/'.", LogLevel.Success);
+                                LogDebug($"    [DEBUG TRANSACCIÓN] Fichero movido a: '{movedPath}'");
                             }
                         }
                         else if (unit.Type == WorkUnitType.RootDirectory)
@@ -542,6 +643,7 @@ namespace DescomprimirUI
                             {
                                 string movedDir = FileSystemHelper.MoveDirectorySafely(unit.RootSourcePath, rootDoneDir);
                                 Log($"  [FINALIZADO] Carpeta '{unit.Name}' movida íntegramente a '_done/' ({Path.GetFileName(movedDir)}).", LogLevel.Success);
+                                LogDebug($"    [DEBUG TRANSACCIÓN] Carpeta movida a: '{movedDir}'");
                             }
                         }
                     }
@@ -552,7 +654,7 @@ namespace DescomprimirUI
                 }
                 else
                 {
-                    Log($"  [TRANSACCION CANCELADA] No se moverá '{unit.Name}' a '_done/' debido a errores durante la extracción/copia. El contenido en origen permanece intacto.", LogLevel.Warning);
+                    Log($"  [TRANSACCION CANCELADA] No se moverá '{unit.Name}' a '_done/' debido a errores. El contenido original permanece intacto.", LogLevel.Warning);
                 }
             }
 
@@ -588,6 +690,8 @@ namespace DescomprimirUI
             ulong requiredBytes = (ulong)uncompressedSizeBytes + (ulong)(bufferMb * 1024 * 1024);
             ulong freeSpace = GetFreeSpaceBytes(targetBaseDir);
 
+            LogDebug($"    [DEBUG DISCO] Verificando '{targetBaseDir}': Libre = {freeSpace / (1024.0 * 1024.0):F2} MB | Requerido = {requiredBytes / (1024.0 * 1024.0):F2} MB");
+
             while (freeSpace < requiredBytes)
             {
                 lock (_pauseLock)
@@ -610,6 +714,8 @@ namespace DescomprimirUI
             string tempExtractDir = Path.Combine(targetBaseDir, $"_temp_extract_{Guid.NewGuid():N}");
             string canonicalTempDir = Path.GetFullPath(tempExtractDir);
             var startTime = DateTime.Now;
+
+            LogDebug($"    [DEBUG TEMPORAL] Asignado directorio de trabajo: '{tempExtractDir}'");
 
             try
             {
@@ -641,101 +747,77 @@ namespace DescomprimirUI
                 bool passwordErrorDetected = false;
 
                 long currentArchiveTotalBytes = uncompressedSizeBytes;
-                long currentArchiveBytesExtracted = 0;
+                string sevenZipBin = GetSevenZipBinaryPath();
+
+                LogDebug($"    [DEBUG MOTOR] Motor predeterminado: SharpCompress (C#) | Motor de respaldo: {(string.IsNullOrEmpty(sevenZipBin) ? "No disponible" : $"7-Zip ({sevenZipBin})")}");
 
                 foreach (var pwd in passwordCandidates)
                 {
                     ct.ThrowIfCancellationRequested();
                     _pauseEvent.Wait(ct);
 
+                    FileSystemHelper.SafeDeleteDirectory(tempExtractDir);
+                    Directory.CreateDirectory(tempExtractDir);
+
+                    bool currentCandidateSuccess = false;
+                    Exception internalEx = null;
+
+                    // 1. Motor Primario: SharpCompress nativo en C# (descompresor interno por defecto)
                     try
                     {
-                        FileSystemHelper.SafeDeleteDirectory(tempExtractDir);
-                        Directory.CreateDirectory(tempExtractDir);
-
-                        currentArchiveBytesExtracted = 0;
-                        var readerOptions = new ReaderOptions { Password = pwd };
-
-                        await Task.Run(() =>
-                        {
-                            var createdDirs = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
-
-                            using (var archiveObj = ArchiveFactory.OpenArchive(archive, readerOptions))
-                            {
-                                foreach (var entry in archiveObj.Entries)
-                                {
-                                    ct.ThrowIfCancellationRequested();
-                                    _pauseEvent.Wait(ct);
-
-                                    if (entry.IsDirectory) continue;
-
-                                    string relativeKey = entry.Key.Replace('/', Path.DirectorySeparatorChar);
-                                    string destinationPath = Path.GetFullPath(Path.Combine(tempExtractDir, relativeKey));
-
-                                    // Validación estricta anti-Zip Slip
-                                    if (!destinationPath.StartsWith(canonicalTempDir + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
-                                    {
-                                        throw new System.Security.SecurityException($"Ruta insegura detectada dentro del archivo comprimido (Zip Slip Attack): '{entry.Key}'");
-                                    }
-
-                                    string dir = Path.GetDirectoryName(destinationPath);
-                                    if (!string.IsNullOrEmpty(dir) && createdDirs.TryAdd(dir, 0))
-                                    {
-                                        Directory.CreateDirectory(dir);
-                                    }
-
-                                    byte[] pooledBuffer = ArrayPool<byte>.Shared.Rent(BufferChunkSize);
-                                    try
-                                    {
-                                        using (var entryStream = entry.OpenEntryStream())
-                                        using (var destStream = new FileStream(
-                                            destinationPath,
-                                            FileMode.Create,
-                                            FileAccess.Write,
-                                            FileShare.None,
-                                            bufferSize: BufferChunkSize,
-                                            FileOptions.SequentialScan | FileOptions.Asynchronous))
-                                        {
-                                            if (entry.Size > 0)
-                                            {
-                                                try { destStream.SetLength(entry.Size); } catch { }
-                                            }
-
-                                            int bytesRead;
-                                            while ((bytesRead = entryStream.Read(pooledBuffer, 0, pooledBuffer.Length)) > 0)
-                                            {
-                                                ct.ThrowIfCancellationRequested();
-                                                _pauseEvent.Wait(ct);
-                                                destStream.Write(pooledBuffer, 0, bytesRead);
-
-                                                currentArchiveBytesExtracted += bytesRead;
-                                                Interlocked.Add(ref _overallBytesExtracted, bytesRead);
-
-                                                ThrottledProgressUpdate(totalArchives, archiveName, currentArchiveBytesExtracted, currentArchiveTotalBytes);
-                                            }
-                                        }
-                                    }
-                                    finally
-                                    {
-                                        ArrayPool<byte>.Shared.Return(pooledBuffer);
-                                    }
-                                }
-                            }
-                        }, ct);
-
-                        successfulPassword = pwd;
-                        extractionSuccess = true;
-                        break;
+                        LogDebug($"    [DEBUG MOTOR] Descomprimiendo con motor interno (SharpCompress) para '{archiveName}'...");
+                        currentCandidateSuccess = await ExtractInternalSharpCompressAsync(
+                            archive, pwd, tempExtractDir, canonicalTempDir,
+                            totalArchives, archiveName, currentArchiveTotalBytes, ct);
                     }
-                    catch (OperationCanceledException)
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
                     {
                         throw;
                     }
                     catch (Exception ex)
                     {
-                        lastExtractionEx = ex;
+                        internalEx = ex;
+                        LogDebug($"    [DEBUG MOTOR INTERNO] Interrupción o error en motor interno: {ex.Message}");
+                    }
+
+                    // 2. Motor Secundario Fallback: Si el motor interno se congela o falla y 7-Zip está disponible
+                    if (!currentCandidateSuccess && !string.IsNullOrEmpty(sevenZipBin))
+                    {
+                        try
+                        {
+                            string reason = internalEx is TimeoutException
+                                ? "bloqueo / congelación en lectura de streams"
+                                : $"incompatibilidad de compresión ({internalEx?.Message})";
+
+                            Log($"    [FALLBACK 7-ZIP] '{archiveName}' requiere descompresor externo ({reason}). Conmutando a 7-Zip nativo...", LogLevel.Warning);
+
+                            FileSystemHelper.SafeDeleteDirectory(tempExtractDir);
+                            Directory.CreateDirectory(tempExtractDir);
+
+                            currentCandidateSuccess = await ExtractExternalSevenZipAsync(
+                                sevenZipBin, archive, pwd, tempExtractDir,
+                                totalArchives, archiveName, uncompressedSizeBytes, currentArchiveTotalBytes, ct);
+                        }
+                        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                        {
+                            throw;
+                        }
+                        catch (Exception ex)
+                        {
+                            lastExtractionEx = ex;
+                        }
+                    }
+
+                    if (currentCandidateSuccess)
+                    {
+                        successfulPassword = pwd;
+                        extractionSuccess = true;
+                        break;
+                    }
+                    else
+                    {
                         passwordErrorDetected = true;
-                        Interlocked.Add(ref _overallBytesExtracted, -currentArchiveBytesExtracted);
+                        if (internalEx != null) lastExtractionEx = internalEx;
                     }
                 }
 
@@ -771,42 +853,44 @@ namespace DescomprimirUI
                     Directory.CreateDirectory(targetBaseDir);
                 }
 
-                // Regla de Extracción: Single Root vs Multi Root
-                if (!string.IsNullOrEmpty(singleRootFolder))
+                // Regla de Extracción: Single Root vs Multi Root con Auto-detección posterior
+                string cleanRoot = singleRootFolder?.Trim('/', '\\', ' ');
+                string extractedSourceDir = !string.IsNullOrEmpty(cleanRoot) ? Path.Combine(tempExtractDir, cleanRoot) : null;
+
+                if (string.IsNullOrEmpty(extractedSourceDir) || !Directory.Exists(extractedSourceDir))
                 {
-                    string cleanRoot = singleRootFolder.Trim('/', '\\', ' ');
-                    string extractedSourceDir = Path.Combine(tempExtractDir, cleanRoot);
-
-                    if (Directory.Exists(extractedSourceDir))
+                    try
                     {
-                        string uniqueName = ArchiveStructureHelper.GetUniqueDirectoryName(targetBaseDir, cleanRoot);
-                        string finalDestDir = Path.Combine(targetBaseDir, uniqueName);
-
-                        if (string.Compare(uniqueName, cleanRoot, StringComparison.OrdinalIgnoreCase) != 0)
+                        var subDirs = Directory.GetDirectories(tempExtractDir);
+                        var looseFiles = Directory.GetFiles(tempExtractDir);
+                        LogDebug($"    [DEBUG POST-EXTRACCIÓN] '{archiveName}': {subDirs.Length} subdirectorios, {looseFiles.Length} ficheros sueltos en raíz temporal.");
+                        if (looseFiles.Length == 0 && subDirs.Length == 1)
                         {
-                            Log($"    [RENOMBRADO] Carpeta raíz '{cleanRoot}' ya existe en destino. Renombrando a '{uniqueName}'.", LogLevel.Warning);
+                            cleanRoot = Path.GetFileName(subDirs[0]);
+                            extractedSourceDir = subDirs[0];
+                            LogDebug($"    [DEBUG AUTO-DETECT] Detectado directorio raíz único post-extracción: '{cleanRoot}'");
                         }
-                        else
-                        {
-                            Log($"    Estructura: Extrayendo directamente directorio raíz '{cleanRoot}'.");
-                        }
+                    }
+                    catch { }
+                }
 
-                        FileSystemHelper.MoveDirectoryContent(extractedSourceDir, finalDestDir);
-                        FileSystemHelper.SafeDeleteDirectory(tempExtractDir);
+                if (!string.IsNullOrEmpty(cleanRoot) && Directory.Exists(extractedSourceDir))
+                {
+                    string uniqueName = ArchiveStructureHelper.GetUniqueDirectoryName(targetBaseDir, cleanRoot);
+                    string finalDestDir = Path.Combine(targetBaseDir, uniqueName);
+
+                    if (string.Compare(uniqueName, cleanRoot, StringComparison.OrdinalIgnoreCase) != 0)
+                    {
+                        Log($"    [RENOMBRADO] Carpeta raíz '{cleanRoot}' ya existe en destino. Renombrando a '{uniqueName}'.", LogLevel.Warning);
                     }
                     else
                     {
-                        string cleanBase = cleanBaseName.Trim('/', '\\', ' ');
-                        string uniqueName = ArchiveStructureHelper.GetUniqueDirectoryName(targetBaseDir, cleanBase);
-                        string finalDestDir = Path.Combine(targetBaseDir, uniqueName);
-
-                        if (string.Compare(uniqueName, cleanBase, StringComparison.OrdinalIgnoreCase) != 0)
-                        {
-                            Log($"    [RENOMBRADO] Carpeta '{cleanBase}' ya existe en destino. Renombrando a '{uniqueName}'.", LogLevel.Warning);
-                        }
-
-                        FileSystemHelper.MoveDirectoryContent(tempExtractDir, finalDestDir);
+                        Log($"    Estructura: Extrayendo directamente directorio raíz '{cleanRoot}'.");
                     }
+
+                    LogDebug($"    [DEBUG MOVIMIENTO] Moviendo contenido desde '{extractedSourceDir}' hacia '{finalDestDir}'...");
+                    FileSystemHelper.MoveDirectoryContent(extractedSourceDir, finalDestDir);
+                    FileSystemHelper.SafeDeleteDirectory(tempExtractDir);
                 }
                 else
                 {
@@ -823,6 +907,7 @@ namespace DescomprimirUI
                         Log($"    Estructura: Creando carpeta contenedora '{cleanBase}'.");
                     }
 
+                    LogDebug($"    [DEBUG MOVIMIENTO] Moviendo contenedor temporal '{tempExtractDir}' hacia '{finalDestDir}'...");
                     FileSystemHelper.MoveDirectoryContent(tempExtractDir, finalDestDir);
                 }
 
@@ -889,6 +974,195 @@ namespace DescomprimirUI
                 CurrentArchivePercentage = currentPct,
                 OverallPercentage = overallPct
             });
+        }
+
+        /// <summary>
+        /// Motor interno nativo C# (SharpCompress) con streaming por bloques (1 MB),
+        /// actualización de progreso continuo en tiempo real y monitor no bloqueante.
+        /// </summary>
+        private async Task<bool> ExtractInternalSharpCompressAsync(
+            string archive,
+            string pwd,
+            string tempExtractDir,
+            string canonicalTempDir,
+            int totalArchives,
+            string archiveName,
+            long currentArchiveTotalBytes,
+            CancellationToken ct)
+        {
+            long archiveBytesExtracted = 0;
+            long lastBytesSample = 0;
+            long lastActivityUtcTicks = DateTime.UtcNow.Ticks;
+
+            var readerOptions = new ReaderOptions { Password = pwd };
+
+            var extractionTask = Task.Run(() =>
+            {
+                using (var archiveObj = ArchiveFactory.OpenArchive(archive, readerOptions))
+                {
+                    byte[] buffer = new byte[1024 * 1024]; // Bloques de 1 MB para I/O de alto rendimiento
+
+                    foreach (var entry in archiveObj.Entries)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        _pauseEvent.Wait(ct);
+
+                        Interlocked.Exchange(ref lastActivityUtcTicks, DateTime.UtcNow.Ticks);
+
+                        if (entry.IsDirectory) continue;
+
+                        string relativeKey = entry.Key.Replace('/', Path.DirectorySeparatorChar);
+                        string destinationPath = Path.GetFullPath(Path.Combine(tempExtractDir, relativeKey));
+
+                        // Validación estricta anti-Zip Slip
+                        if (!destinationPath.StartsWith(canonicalTempDir + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                        {
+                            throw new System.Security.SecurityException($"Ruta insegura detectada dentro del archivo comprimido (Zip Slip Attack): '{entry.Key}'");
+                        }
+
+                        string parentDir = Path.GetDirectoryName(destinationPath);
+                        if (!string.IsNullOrEmpty(parentDir) && !Directory.Exists(parentDir))
+                        {
+                            Directory.CreateDirectory(parentDir);
+                        }
+
+                        if (entry.Size == 0)
+                        {
+                            using (File.Create(destinationPath)) { }
+                            continue;
+                        }
+
+                        using (var inStream = entry.OpenEntryStream())
+                        using (var outStream = new FileStream(destinationPath, FileMode.Create, FileAccess.Write, FileShare.None, 1024 * 1024))
+                        {
+                            int bytesRead;
+                            while ((bytesRead = inStream.Read(buffer, 0, buffer.Length)) > 0)
+                            {
+                                ct.ThrowIfCancellationRequested();
+                                _pauseEvent.Wait(ct);
+
+                                outStream.Write(buffer, 0, bytesRead);
+
+                                Interlocked.Add(ref archiveBytesExtracted, bytesRead);
+                                Interlocked.Add(ref _overallBytesExtracted, bytesRead);
+                                Interlocked.Exchange(ref lastActivityUtcTicks, DateTime.UtcNow.Ticks);
+
+                                ThrottledProgressUpdate(totalArchives, archiveName, Interlocked.Read(ref archiveBytesExtracted), currentArchiveTotalBytes);
+                            }
+                        }
+
+                        Interlocked.Exchange(ref lastActivityUtcTicks, DateTime.UtcNow.Ticks);
+                    }
+                }
+            }, ct);
+
+            // Monitor de progreso activo no bloqueante (Watchdog asíncrono)
+            try
+            {
+                while (!extractionTask.IsCompleted)
+                {
+                    var delayTask = Task.Delay(500, ct);
+                    await Task.WhenAny(extractionTask, delayTask);
+
+                    if (extractionTask.IsCompleted)
+                    {
+                        break;
+                    }
+
+                    if (IsPaused)
+                    {
+                        Interlocked.Exchange(ref lastActivityUtcTicks, DateTime.UtcNow.Ticks);
+                        continue;
+                    }
+
+                    long currentBytes = Interlocked.Read(ref archiveBytesExtracted);
+                    if (currentBytes > lastBytesSample)
+                    {
+                        lastBytesSample = currentBytes;
+                        Interlocked.Exchange(ref lastActivityUtcTicks, DateTime.UtcNow.Ticks);
+                    }
+                    else
+                    {
+                        long lastTicks = Interlocked.Read(ref lastActivityUtcTicks);
+                        long elapsedMs = (DateTime.UtcNow.Ticks - lastTicks) / TimeSpan.TicksPerMillisecond;
+                        if (elapsedMs >= 10000) // 10 segundos sin actividad en ningún byte
+                        {
+                            Interlocked.Add(ref _overallBytesExtracted, -Interlocked.Read(ref archiveBytesExtracted));
+                            throw new TimeoutException($"La extracción interna con SharpCompress se quedó congelada (inactiva durante {elapsedMs / 1000.0:F1}s).");
+                        }
+                    }
+                }
+
+                // Propagar excepciones si extractionTask falló
+                await extractionTask;
+                return true;
+            }
+            catch (Exception)
+            {
+                Interlocked.Add(ref _overallBytesExtracted, -Interlocked.Read(ref archiveBytesExtracted));
+                throw;
+            }
+        }
+
+        /// <summary>
+        /// Motor externo (7-Zip oficial) para formatos complejos, archivos sólidos y flujos con filtros avanzados.
+        /// </summary>
+        private async Task<bool> ExtractExternalSevenZipAsync(
+            string sevenZipBin,
+            string archive,
+            string pwd,
+            string tempExtractDir,
+            int totalArchives,
+            string archiveName,
+            long uncompressedSizeBytes,
+            long currentArchiveTotalBytes,
+            CancellationToken ct)
+        {
+            var pinfo = new ProcessStartInfo
+            {
+                FileName = sevenZipBin,
+                Arguments = string.IsNullOrEmpty(pwd)
+                    ? $"x \"{archive}\" -o\"{tempExtractDir}\" -y -bso0 -bsp0"
+                    : $"x \"{archive}\" -o\"{tempExtractDir}\" -p\"{pwd.Replace("\"", "\\\"")}\" -y -bso0 -bsp0",
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+
+            LogDebug($"    [DEBUG COMANDO 7Z] {pinfo.FileName} {pinfo.Arguments}");
+
+            using var process = new Process { StartInfo = pinfo };
+            process.Start();
+
+            using var reg = ct.Register(() =>
+            {
+                try { if (!process.HasExited) process.Kill(true); } catch { }
+            });
+
+            await process.WaitForExitAsync(ct);
+
+            LogDebug($"    [DEBUG RETORNO 7Z] Proceso finalizado con ExitCode = {process.ExitCode}");
+
+            if (process.ExitCode == 0)
+            {
+                long extractedBytes = 0;
+                try
+                {
+                    foreach (var f in Directory.EnumerateFiles(tempExtractDir, "*.*", SearchOption.AllDirectories))
+                    {
+                        extractedBytes += new FileInfo(f).Length;
+                    }
+                }
+                catch { }
+
+                if (extractedBytes == 0) extractedBytes = uncompressedSizeBytes;
+                Interlocked.Add(ref _overallBytesExtracted, extractedBytes);
+                ThrottledProgressUpdate(totalArchives, archiveName, extractedBytes, currentArchiveTotalBytes);
+                return true;
+            }
+
+            return false;
         }
     }
 }
