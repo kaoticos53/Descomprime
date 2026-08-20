@@ -1,35 +1,63 @@
-namespace DescomprimirUI;
+using System;
+using System.IO;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows.Forms;
 
-static class Program
+namespace DescomprimirUI
 {
-    /// <summary>
-    ///  The main entry point for the application.
-    /// </summary>
-    [STAThread]
-    static void Main(string[] args)
+    static class Program
     {
-        if (args.Length > 0 && args[0] == "--test")
+        /// <summary>
+        /// Punto de entrada principal para la aplicación.
+        /// </summary>
+        [STAThread]
+        static void Main(string[] args)
         {
-            RunTestMode().GetAwaiter().GetResult();
-            return;
+            if (args.Length > 0 && args[0] == "--test")
+            {
+                RunTestMode().GetAwaiter().GetResult();
+                return;
+            }
+
+            // Manejo global de excepciones para evitar cierres abruptos
+            Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+            Application.ThreadException += (s, e) =>
+            {
+                MessageBox.Show(
+                    $"Ocurrió un error inesperado en la interfaz gráfica:\n\n{e.Exception.Message}",
+                    "Error de Ejecución",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Error);
+            };
+
+            AppDomain.CurrentDomain.UnhandledException += (s, e) =>
+            {
+                if (e.ExceptionObject is Exception ex)
+                {
+                    MessageBox.Show(
+                        $"Error crítico en el motor de ejecución:\n\n{ex.Message}",
+                        "Error Crítico",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Stop);
+                }
+            };
+
+            ApplicationConfiguration.Initialize();
+            Application.Run(new MainForm());
         }
 
-        // To customize application configuration such as set high DPI settings or default font,
-        // see https://aka.ms/applicationconfiguration.
-        ApplicationConfiguration.Initialize();
-        Application.Run(new MainForm());
-    }    
+        static async Task RunTestMode()
+        {
+            Console.WriteLine("Iniciando prueba del motor en modo consola...");
+            var engine = new DecompressorEngine();
+            engine.OnLog += (msg, level) => Console.WriteLine($"[{level}] {msg}");
+            engine.OnProgress += (proc, tot) => Console.WriteLine($"Progreso: {proc}/{tot}");
 
-    static async System.Threading.Tasks.Task RunTestMode()
-    {
-        System.Console.WriteLine("Iniciando prueba del motor en modo consola...");
-        var engine = new DecompressorEngine();
-        engine.OnLog += (msg, level) => System.Console.WriteLine($"[{level}] {msg}");
-        engine.OnProgress += (proc, tot) => System.Console.WriteLine($"Progreso: {proc}/{tot}");
+            string source = Path.GetFullPath("test_workspace/source");
+            string dest = Path.GetFullPath("test_workspace/destination");
 
-        string source = System.IO.Path.GetFullPath("test_workspace/source");
-        string dest = System.IO.Path.GetFullPath("test_workspace/destination");
-
-        await engine.RunDecompressionAsync(source, dest, 50, System.Threading.CancellationToken.None);
+            await engine.RunDecompressionAsync(source, dest, 50, CancellationToken.None);
+        }
     }
 }

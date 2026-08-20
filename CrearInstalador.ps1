@@ -13,8 +13,16 @@ if ($LASTEXITCODE -ne 0) {
 Write-Host "`n=== Buscando Compilador de Inno Setup ===" -ForegroundColor Cyan
 $iscc = "C:\Users\ricardo\AppData\Local\Programs\Inno Setup 6\ISCC.exe"
 if (-not (Test-Path $iscc)) {
-    # Fallback al path alternativo
+    $iscc = "C:\Program Files\Inno Setup 6\ISCC.exe"
+}
+if (-not (Test-Path $iscc)) {
     $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+}
+if (-not (Test-Path $iscc)) {
+    $cmd = Get-Command ISCC -ErrorAction SilentlyContinue
+    if ($cmd) {
+        $iscc = $cmd.Source
+    }
 }
 
 if (-not (Test-Path $iscc)) {

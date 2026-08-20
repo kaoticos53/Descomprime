@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Drawing;
 using System.IO;
 using System.Media;
@@ -51,12 +52,19 @@ namespace DescomprimirUI
         private DecompressorEngine _engine;
         private CancellationTokenSource _cts;
 
+        private readonly ConcurrentQueue<(string Message, LogLevel Level)> _logQueue = new ConcurrentQueue<(string, LogLevel)>();
+        private System.Windows.Forms.Timer _logFlushTimer;
+
         public MainForm()
         {
-            InitializeComponent();
             _engine = new DecompressorEngine();
+            InitializeComponent();
 
-            // Vincular eventos del motor
+            _logFlushTimer = new System.Windows.Forms.Timer { Interval = 100 };
+            _logFlushTimer.Tick += (s, e) => FlushLogQueue();
+            _logFlushTimer.Start();
+
+            // Suscribir eventos del motor
             _engine.OnLog += LogToConsole;
             _engine.OnProgress += UpdateProgress;
             _engine.OnDetailedProgress += UpdateProgressDetailed;
@@ -629,39 +637,45 @@ namespace DescomprimirUI
 
         private void LogToConsole(string message, LogLevel level)
         {
-            if (txtLog.InvokeRequired)
+            _logQueue.Enqueue((message, level));
+        }
+
+        private void FlushLogQueue()
+        {
+            if (_logQueue.IsEmpty || txtLog.IsDisposed) return;
+
+            bool hadMessages = false;
+            while (_logQueue.TryDequeue(out var item))
             {
-                txtLog.Invoke(new Action(() => LogToConsole(message, level)));
-                return;
+                hadMessages = true;
+                Color color = txtLog.ForeColor;
+                switch (item.Level)
+                {
+                    case LogLevel.Info:
+                        color = txtLog.ForeColor;
+                        break;
+                    case LogLevel.Warning:
+                        color = Color.FromArgb(255, 193, 7); // Amarillo
+                        break;
+                    case LogLevel.Error:
+                        color = Color.FromArgb(244, 67, 54); // Rojo
+                        break;
+                    case LogLevel.Success:
+                        color = Color.FromArgb(0, 230, 118); // Verde
+                        break;
+                    case LogLevel.Header:
+                        color = Color.FromArgb(0, 188, 212); // Cyan
+                        break;
+                }
+
+                txtLog.SelectionStart = txtLog.TextLength;
+                txtLog.SelectionLength = 0;
+                txtLog.SelectionColor = color;
+                txtLog.AppendText(item.Message + Environment.NewLine);
+                txtLog.SelectionColor = txtLog.ForeColor;
             }
 
-            Color color = txtLog.ForeColor;
-            switch (level)
-            {
-                case LogLevel.Info:
-                    color = txtLog.ForeColor;
-                    break;
-                case LogLevel.Warning:
-                    color = Color.FromArgb(255, 193, 7); // Amarillo
-                    break;
-                case LogLevel.Error:
-                    color = Color.FromArgb(244, 67, 54); // Rojo
-                    break;
-                case LogLevel.Success:
-                    color = Color.FromArgb(0, 230, 118); // Verde
-                    break;
-                case LogLevel.Header:
-                    color = Color.FromArgb(0, 188, 212); // Cyan
-                    break;
-            }
-
-            txtLog.SelectionStart = txtLog.TextLength;
-            txtLog.SelectionLength = 0;
-            txtLog.SelectionColor = color;
-            txtLog.AppendText(message + Environment.NewLine);
-            txtLog.SelectionColor = txtLog.ForeColor;
-
-            if (SettingsManager.Current.AutoScrollLogs)
+            if (hadMessages && SettingsManager.Current.AutoScrollLogs)
             {
                 txtLog.ScrollToCaret();
             }
@@ -780,6 +794,7 @@ namespace DescomprimirUI
 
             _cts = new CancellationTokenSource();
             _engine.ConfiguredLogLevel = SettingsManager.Current.LogLevel;
+            _engine.MaxDegreeOfParallelism = SettingsManager.Current.MaxDegreeOfParallelism;
             _engine.Passwords = SettingsManager.Current.Passwords;
 
             bool wasCompletedWithoutCancellation = false;
@@ -802,6 +817,7 @@ namespace DescomprimirUI
             }
             finally
             {
+                FlushLogQueue();
                 _isProcessing = false;
                 RefreshButtonTheme(btnAction);
                 btnAction.Text = "Iniciar Descompresión";
@@ -832,6 +848,34 @@ namespace DescomprimirUI
                     }
                 }
             }
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            if (_isProcessing)
+            {
+                var confirm = MessageBox.Show(
+                    this,
+                    "Hay un proceso de descompresión en curso.\n¿Deseas cancelarlo y salir de la aplicación?",
+                    "Confirmar Salida",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Warning);
+
+                if (confirm != DialogResult.Yes)
+                {
+                    e.Cancel = true;
+                    return;
+                }
+
+                _cts?.Cancel();
+                _engine?.Resume();
+            }
+
+            _logFlushTimer?.Stop();
+            _logFlushTimer?.Dispose();
+            _logFlushTimer = null;
+
+            base.OnFormClosing(e);
         }
     }
 }

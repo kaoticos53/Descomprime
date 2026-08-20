@@ -7,14 +7,33 @@ using System.Text.RegularExpressions;
 namespace DescomprimirUI.Helpers
 {
     /// <summary>
-    /// Utilidades para el análisis de extensiones comprimidas, detección de partes primarias/secundarias y agrupación multi-volumen.
+    /// Utilidades optimizadas para el análisis de extensiones comprimidas, detección de partes primarias/secundarias y agrupación multi-volumen.
+    /// Utiliza Source Generated Regexes de .NET 10 para cero asignaciones y máxima velocidad en CPU.
     /// </summary>
-    public static class MultiVolumeArchiveHelper
+    public static partial class MultiVolumeArchiveHelper
     {
         private static readonly HashSet<string> SupportedExtensions = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
             ".zip", ".rar", ".7z", ".tar", ".gz", ".tgz", ".bz2", ".tbz2", ".xz", ".txz", ".iso", ".cbz", ".cbr"
         };
+
+        [GeneratedRegex(@"\.7z\.\d+$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+        private static partial Regex SzMultiVolumeRegex();
+
+        [GeneratedRegex(@"\.part(\d+)\.rar$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+        private static partial Regex RarPartMatchRegex();
+
+        [GeneratedRegex(@"^(.*)\.part\d+\.rar$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+        private static partial Regex RarPartPrefixRegex();
+
+        [GeneratedRegex(@"^(.*)\.7z\.001$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+        private static partial Regex SzFirstVolumeRegex();
+
+        [GeneratedRegex(@"^\.r\d+$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+        private static partial Regex OldRarVolumeRegex();
+
+        [GeneratedRegex(@"^\.z\d+$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+        private static partial Regex OldZipVolumeRegex();
 
         /// <summary>
         /// Determina si un archivo es un comprimido soportado y es apto como punto de inicio de descompresión (no es parte secundaria).
@@ -33,17 +52,17 @@ namespace DescomprimirUI.Helpers
         public static bool IsSecondaryPart(string filePath)
         {
             if (string.IsNullOrEmpty(filePath)) return false;
-            string ext = Path.GetExtension(filePath).ToLowerInvariant();
-            string name = Path.GetFileName(filePath).ToLowerInvariant();
+            string ext = Path.GetExtension(filePath);
+            string name = Path.GetFileName(filePath);
 
             // 7z multi-volumen: .7z.002, .7z.003...
-            if (Regex.IsMatch(name, @"\.7z\.\d+$") && !name.EndsWith(".7z.001"))
+            if (SzMultiVolumeRegex().IsMatch(name) && !name.EndsWith(".7z.001", StringComparison.OrdinalIgnoreCase))
             {
                 return true;
             }
 
             // RAR dividido moderno (.part02.rar, .part03.rar, etc.)
-            var rarMatch = Regex.Match(name, @"\.part(\d+)\.rar$");
+            var rarMatch = RarPartMatchRegex().Match(name);
             if (rarMatch.Success)
             {
                 if (int.TryParse(rarMatch.Groups[1].Value, out int partNum) && partNum != 1)
@@ -53,13 +72,13 @@ namespace DescomprimirUI.Helpers
             }
 
             // RAR dividido clásico (.r00, .r01, .r02...)
-            if (Regex.IsMatch(ext, @"^\.r\d{2,}$"))
+            if (OldRarVolumeRegex().IsMatch(ext))
             {
                 return true;
             }
 
             // ZIP dividido clásico (.z01, .z02...)
-            if (Regex.IsMatch(ext, @"^\.z\d{2,}$"))
+            if (OldZipVolumeRegex().IsMatch(ext))
             {
                 return true;
             }
@@ -76,15 +95,15 @@ namespace DescomprimirUI.Helpers
             var fileInfo = new FileInfo(primaryFilePath);
             var parentDir = fileInfo.DirectoryName;
             var name = fileInfo.Name;
-            var ext = fileInfo.Extension.ToLowerInvariant();
+            var ext = fileInfo.Extension;
 
             if (string.IsNullOrEmpty(parentDir) || !Directory.Exists(parentDir)) return parts;
 
-            var rarMatch = Regex.Match(name, @"^(.*)\.part\d+\.rar$", RegexOptions.IgnoreCase);
+            var rarMatch = RarPartPrefixRegex().Match(name);
             if (rarMatch.Success)
             {
                 string prefix = rarMatch.Groups[1].Value;
-                var siblings = Directory.GetFiles(parentDir, "*.*", SearchOption.TopDirectoryOnly);
+                var siblings = Directory.EnumerateFiles(parentDir, "*.*", SearchOption.TopDirectoryOnly);
                 foreach (var sibling in siblings)
                 {
                     var sibName = Path.GetFileName(sibling);
@@ -99,11 +118,11 @@ namespace DescomprimirUI.Helpers
             }
             else if (name.EndsWith(".7z.001", StringComparison.OrdinalIgnoreCase))
             {
-                var szMatch = Regex.Match(name, @"^(.*)\.7z\.001$", RegexOptions.IgnoreCase);
+                var szMatch = SzFirstVolumeRegex().Match(name);
                 if (szMatch.Success)
                 {
                     string prefix = szMatch.Groups[1].Value;
-                    var siblings = Directory.GetFiles(parentDir, "*.*", SearchOption.TopDirectoryOnly);
+                    var siblings = Directory.EnumerateFiles(parentDir, "*.*", SearchOption.TopDirectoryOnly);
                     foreach (var sibling in siblings)
                     {
                         var sibName = Path.GetFileName(sibling);
@@ -117,15 +136,15 @@ namespace DescomprimirUI.Helpers
                     }
                 }
             }
-            else if (ext == ".rar")
+            else if (ext.Equals(".rar", StringComparison.OrdinalIgnoreCase))
             {
                 string prefix = Path.GetFileNameWithoutExtension(primaryFilePath);
-                var siblings = Directory.GetFiles(parentDir, "*.*", SearchOption.TopDirectoryOnly);
+                var siblings = Directory.EnumerateFiles(parentDir, "*.*", SearchOption.TopDirectoryOnly);
                 foreach (var sibling in siblings)
                 {
-                    var sibExt = Path.GetExtension(sibling).ToLowerInvariant();
+                    var sibExt = Path.GetExtension(sibling);
                     var sibPrefix = Path.GetFileNameWithoutExtension(sibling);
-                    if (string.Compare(sibPrefix, prefix, StringComparison.OrdinalIgnoreCase) == 0 && Regex.IsMatch(sibExt, @"^\.r\d{2,}$"))
+                    if (string.Compare(sibPrefix, prefix, StringComparison.OrdinalIgnoreCase) == 0 && OldRarVolumeRegex().IsMatch(sibExt))
                     {
                         if (!parts.Contains(sibling, StringComparer.OrdinalIgnoreCase))
                         {
@@ -134,15 +153,15 @@ namespace DescomprimirUI.Helpers
                     }
                 }
             }
-            else if (ext == ".zip")
+            else if (ext.Equals(".zip", StringComparison.OrdinalIgnoreCase))
             {
                 string prefix = Path.GetFileNameWithoutExtension(primaryFilePath);
-                var siblings = Directory.GetFiles(parentDir, "*.*", SearchOption.TopDirectoryOnly);
+                var siblings = Directory.EnumerateFiles(parentDir, "*.*", SearchOption.TopDirectoryOnly);
                 foreach (var sibling in siblings)
                 {
-                    var sibExt = Path.GetExtension(sibling).ToLowerInvariant();
+                    var sibExt = Path.GetExtension(sibling);
                     var sibPrefix = Path.GetFileNameWithoutExtension(sibling);
-                    if (string.Compare(sibPrefix, prefix, StringComparison.OrdinalIgnoreCase) == 0 && Regex.IsMatch(sibExt, @"^\.z\d{2,}$"))
+                    if (string.Compare(sibPrefix, prefix, StringComparison.OrdinalIgnoreCase) == 0 && OldZipVolumeRegex().IsMatch(sibExt))
                     {
                         if (!parts.Contains(sibling, StringComparer.OrdinalIgnoreCase))
                         {
@@ -161,10 +180,10 @@ namespace DescomprimirUI.Helpers
         public static string GetCleanArchiveBaseName(string filePath)
         {
             string name = Path.GetFileName(filePath);
-            var rarMatch = Regex.Match(name, @"^(.*)\.part\d+\.rar$", RegexOptions.IgnoreCase);
+            var rarMatch = RarPartPrefixRegex().Match(name);
             if (rarMatch.Success) return rarMatch.Groups[1].Value;
 
-            var szMatch = Regex.Match(name, @"^(.*)\.7z\.001$", RegexOptions.IgnoreCase);
+            var szMatch = SzFirstVolumeRegex().Match(name);
             if (szMatch.Success) return szMatch.Groups[1].Value;
 
             return Path.GetFileNameWithoutExtension(filePath);

@@ -29,6 +29,7 @@ namespace DescomprimirUI.Models
         public bool AutoScrollLogs { get; set; } = true;
         public bool PlayCompletionSound { get; set; } = true;
         public bool ConfirmCancellation { get; set; } = true;
+        public int MaxDegreeOfParallelism { get; set; } = 0; // 0 = Automático (núcleos de CPU)
         public List<string> Passwords { get; set; } = new List<string>();
     }
 }

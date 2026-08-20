@@ -19,6 +19,7 @@ param (
     [string]$SourceDir = $PWD.Path,
     [string]$DestDir,
     [int]$BufferMB = 50,
+    [int]$MaxThreads = [Environment]::ProcessorCount,
     [string[]]$PasswordList = @()
 )
 
@@ -494,7 +495,8 @@ foreach ($archive in $eligibleArchives) {
         $pinfo = New-Object System.Diagnostics.ProcessStartInfo
         $pinfo.FileName = $SevenZipPath
         if ($pwd -ne $null) {
-            $pinfo.Arguments = 'x "{0}" -o"{1}" -p"{2}" -y' -f $archive.FullName, $tempExtractDir, $pwd
+            $escapedPwd = $pwd.Replace('"', '\"')
+            $pinfo.Arguments = 'x "{0}" -o"{1}" -p"{2}" -y' -f $archive.FullName, $tempExtractDir, $escapedPwd
         } else {
             $pinfo.Arguments = 'x "{0}" -o"{1}" -y' -f $archive.FullName, $tempExtractDir
         }

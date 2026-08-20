@@ -57,9 +57,9 @@ namespace DescomprimirUI.Controls
         protected override void OnPaint(PaintEventArgs e)
         {
             base.OnPaint(e);
-            if (_max <= 0) return;
+            if (_max <= 0 || Width <= 0 || Height <= 0) return;
 
-            float percent = (float)_value / _max;
+            float percent = Math.Clamp((float)_value / _max, 0f, 1f);
             int width = (int)(Width * percent);
 
             if (width > 0)

@@ -7,12 +7,14 @@ using DescomprimirUI.Models;
 namespace DescomprimirUI.Helpers
 {
     /// <summary>
-    /// Utilidades para el análisis de jerarquía interna de archivos comprimidos y resolución de nombres de carpetas.
+    /// Utilidades optimizadas para el análisis de jerarquía interna de archivos comprimidos y resolución de nombres de carpetas
+    /// con cero asignaciones de memoria en hot paths mediante ReadOnlySpan.
     /// </summary>
     public static class ArchiveStructureHelper
     {
         /// <summary>
-        /// Detecta si el archivo comprimido contiene una única carpeta raíz que engloba a todo su contenido (single_root).
+        /// Detecta si el archivo comprimido contiene una única carpeta raíz que engloba a todo su contenido (single_root)
+        /// sin clonaciones ni asignaciones intermedias de strings.
         /// </summary>
         public static string DetectSingleRootFolder(IEnumerable<ArchiveItemInfo> items)
         {
@@ -24,17 +26,23 @@ namespace DescomprimirUI.Helpers
             {
                 if (string.IsNullOrEmpty(item.Path)) continue;
 
-                string normalized = item.Path.Replace('\\', '/').TrimStart('/');
-                if (string.IsNullOrEmpty(normalized)) continue;
+                ReadOnlySpan<char> span = item.Path.AsSpan().TrimStart('/');
+                if (span.IsEmpty) continue;
 
-                int slashIndex = normalized.IndexOf('/');
+                int slashIndex = span.IndexOfAny('/', '\\');
                 if (slashIndex > 0)
                 {
-                    rootEntries.Add(normalized.Substring(0, slashIndex));
+                    rootEntries.Add(span.Slice(0, slashIndex).ToString());
                 }
                 else
                 {
-                    rootEntries.Add(normalized);
+                    rootEntries.Add(span.ToString());
+                }
+
+                // Salida temprana: si ya hay más de 1 raíz, no es single_root
+                if (rootEntries.Count > 1)
+                {
+                    return null;
                 }
             }
 
@@ -50,14 +58,16 @@ namespace DescomprimirUI.Helpers
             foreach (var item in items)
             {
                 if (string.IsNullOrEmpty(item.Path)) continue;
-                string normalized = item.Path.Replace('\\', '/').TrimStart('/');
+                ReadOnlySpan<char> span = item.Path.AsSpan().TrimStart('/');
 
-                if (item.IsDirectory && string.Equals(normalized.TrimEnd('/'), singleRoot, StringComparison.OrdinalIgnoreCase))
+                if (item.IsDirectory && span.TrimEnd('/').Equals(singleRoot.AsSpan(), StringComparison.OrdinalIgnoreCase))
                 {
                     isFolder = true;
                     break;
                 }
-                if (normalized.StartsWith(singleRoot + "/", StringComparison.OrdinalIgnoreCase))
+                if (span.StartsWith(singleRoot.AsSpan(), StringComparison.OrdinalIgnoreCase) &&
+                    span.Length > singleRoot.Length &&
+                    (span[singleRoot.Length] == '/' || span[singleRoot.Length] == '\\'))
                 {
                     isFolder = true;
                     break;

@@ -39,13 +39,16 @@ namespace DescomprimirUI
             }
         }
 
-        public static AppSettings LoadSettings()
+        public static string DefaultSettingsFilePath => SettingsFilePath;
+
+        public static AppSettings LoadSettings(string filePath = null)
         {
+            string targetPath = filePath ?? SettingsFilePath;
             try
             {
-                if (File.Exists(SettingsFilePath))
+                if (File.Exists(targetPath))
                 {
-                    string json = File.ReadAllText(SettingsFilePath);
+                    string json = File.ReadAllText(targetPath);
                     var settings = JsonSerializer.Deserialize<AppSettings>(json, JsonOptions);
                     if (settings != null)
                     {
@@ -61,19 +64,28 @@ namespace DescomprimirUI
             return new AppSettings();
         }
 
-        public static void SaveSettings(AppSettings settings = null)
+        public static void SaveSettings(AppSettings settings = null, string filePath = null)
         {
+            string targetPath = filePath ?? SettingsFilePath;
+            string targetDir = Path.GetDirectoryName(targetPath);
+
             try
             {
                 var toSave = settings ?? _currentSettings ?? new AppSettings();
-                if (!Directory.Exists(SettingsDirectory))
+                if (!string.IsNullOrEmpty(targetDir) && !Directory.Exists(targetDir))
                 {
-                    Directory.CreateDirectory(SettingsDirectory);
+                    Directory.CreateDirectory(targetDir);
                 }
 
+                string tempPath = targetPath + ".tmp";
                 string json = JsonSerializer.Serialize(toSave, JsonOptions);
-                File.WriteAllText(SettingsFilePath, json);
-                _currentSettings = toSave;
+                File.WriteAllText(tempPath, json);
+                File.Move(tempPath, targetPath, overwrite: true);
+
+                if (filePath == null)
+                {
+                    _currentSettings = toSave;
+                }
             }
             catch
             {
