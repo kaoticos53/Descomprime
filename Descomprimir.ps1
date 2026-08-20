@@ -18,7 +18,8 @@
 param (
     [string]$SourceDir = $PWD.Path,
     [string]$DestDir,
-    [int]$BufferMB = 50
+    [int]$BufferMB = 50,
+    [string[]]$PasswordList = @()
 )
 
 # --- CONFIGURACION Y PRERREQUISITOS ---
@@ -472,26 +473,57 @@ foreach ($archive in $eligibleArchives) {
     $tempExtractDir = Join-Path $DestDir $tempDirName
     New-Item -ItemType Directory -Path $tempExtractDir -Force | Out-Null
 
-    # 6. Ejecutar extraccion con 7z en el directorio temporal
+    # 6. Ejecutar extraccion con 7z en el directorio temporal (con soporte para contraseñas)
     Write-Host "  Extrayendo..." -ForegroundColor Gray
-    $pinfo = New-Object System.Diagnostics.ProcessStartInfo
-    $pinfo.FileName = $SevenZipPath
-    $pinfo.Arguments = 'x "{0}" -o"{1}" -y' -f $archive.FullName, $tempExtractDir
-    $pinfo.RedirectStandardOutput = $true
-    $pinfo.UseShellExecute = $false
-    $pinfo.CreateNoWindow = $true
+    
+    $candidates = @($null)
+    if ($PasswordList -ne $null -and $PasswordList.Count -gt 0) {
+        $candidates += $PasswordList
+    }
 
-    $process = New-Object System.Diagnostics.Process
-    $process.StartInfo = $pinfo
+    $successfulPassword = $null
+    $extractionSuccess = $false
+    $duration = 0
+
+    foreach ($pwd in $candidates) {
+        if (Test-Path $tempExtractDir) {
+            [System.IO.Directory]::Delete($tempExtractDir, $true)
+        }
+        New-Item -ItemType Directory -Path $tempExtractDir -Force | Out-Null
+
+        $pinfo = New-Object System.Diagnostics.ProcessStartInfo
+        $pinfo.FileName = $SevenZipPath
+        if ($pwd -ne $null) {
+            $pinfo.Arguments = 'x "{0}" -o"{1}" -p"{2}" -y' -f $archive.FullName, $tempExtractDir, $pwd
+        } else {
+            $pinfo.Arguments = 'x "{0}" -o"{1}" -y' -f $archive.FullName, $tempExtractDir
+        }
+        $pinfo.RedirectStandardOutput = $true
+        $pinfo.UseShellExecute = $false
+        $pinfo.CreateNoWindow = $true
+
+        $process = New-Object System.Diagnostics.Process
+        $process.StartInfo = $pinfo
+        
+        $startTime = Get-Date
+        $process.Start() | Out-Null
+        $process.WaitForExit()
+        $endTime = Get-Date
+
+        if ($process.ExitCode -eq 0) {
+            $successfulPassword = $pwd
+            $extractionSuccess = $true
+            $duration = [Math]::Round(($endTime - $startTime).TotalSeconds, 2)
+            break
+        }
+    }
     
-    $startTime = Get-Date
-    $process.Start() | Out-Null
-    $process.WaitForExit()
-    $endTime = Get-Date
-    
-    if ($process.ExitCode -eq 0) {
-        $duration = [Math]::Round(($endTime - $startTime).TotalSeconds, 2)
-        Write-Host "  [EXITO] Extraccion completada con exito en $duration segundos." -ForegroundColor Green
+    if ($extractionSuccess) {
+        if ($successfulPassword -ne $null) {
+            Write-Host "  [EXITO] Extraccion completada en $duration seg. [Contraseña: '$successfulPassword']" -ForegroundColor Green
+        } else {
+            Write-Host "  [EXITO] Extraccion completada con exito en $duration segundos." -ForegroundColor Green
+        }
         
         # 7. Mover el contenido temporal a su destino definitivo renombrando si ya existe
         if ($singleRootFolder -ne $null) {
@@ -546,7 +578,11 @@ foreach ($archive in $eligibleArchives) {
             [System.IO.File]::Move($part.FullName, $destPartPath)
         }
     } else {
-        Write-Host "  [ERROR] La extraccion fallo. 7-Zip codigo de salida: $($process.ExitCode)" -ForegroundColor Red
+        if ($PasswordList.Count -gt 0) {
+            Write-Host "  [ERROR CONTRASEÑA] El archivo requiere contraseña y no se encontró ninguna clave válida ($($PasswordList.Count) probadas)." -ForegroundColor Red
+        } else {
+            Write-Host "  [ERROR] La extraccion fallo. El archivo podria requerir contrasena o estar corrupto." -ForegroundColor Red
+        }
         # Limpiar carpeta temporal si la extraccion fallo
         if (Test-Path $tempExtractDir) {
             [System.IO.Directory]::Delete($tempExtractDir, $true)

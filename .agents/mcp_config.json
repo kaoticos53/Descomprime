@@ -1,0 +1,22 @@
+{
+  "mcpServers": {
+    "memory": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@modelcontextprotocol/server-memory"
+      ],
+      "env": {
+        "MEMORY_FILE_PATH": "d:/Users/ricardo/Documents/GitHub/Descomprime/.antigravity/memory_store.json"
+      }
+    },
+    "ripgrep": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@modelcontextprotocol/server-ripgrep",
+        "d:/Users/ricardo/Documents/GitHub/Descomprime"
+      ]
+    }
+  }
+}

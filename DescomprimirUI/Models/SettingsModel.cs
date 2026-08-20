@@ -1,0 +1,34 @@
+using System;
+using System.Collections.Generic;
+
+namespace DescomprimirUI.Models
+{
+    public enum AppTheme
+    {
+        Dark = 0,
+        Light = 1,
+        System = 2
+    }
+
+    public enum AppLogLevel
+    {
+        Verbose = 0,            // Completo: Muestra todo el detalle del proceso
+        Summary = 1,            // Resumen: Muestra encabezados y resultado por fichero con tamaño y duración
+        WarningsAndErrors = 2,  // Advertencias y Errores
+        ErrorsOnly = 3          // Solo Errores
+    }
+
+    public class AppSettings
+    {
+        public AppTheme Theme { get; set; } = AppTheme.Dark;
+        public AppLogLevel LogLevel { get; set; } = AppLogLevel.Verbose;
+        public int DefaultBufferMB { get; set; } = 50;
+        public bool RememberLastFolders { get; set; } = true;
+        public string LastSourceDir { get; set; } = string.Empty;
+        public string LastDestDir { get; set; } = string.Empty;
+        public bool AutoScrollLogs { get; set; } = true;
+        public bool PlayCompletionSound { get; set; } = true;
+        public bool ConfirmCancellation { get; set; } = true;
+        public List<string> Passwords { get; set; } = new List<string>();
+    }
+}
