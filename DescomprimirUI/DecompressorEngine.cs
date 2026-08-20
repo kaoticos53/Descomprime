@@ -772,36 +772,55 @@ namespace DescomprimirUI
                 }
 
                 // Regla de Extracción: Single Root vs Multi Root
-                if (singleRootFolder != null)
+                if (!string.IsNullOrEmpty(singleRootFolder))
                 {
-                    string extractedSourceDir = Path.Combine(tempExtractDir, singleRootFolder);
-                    string uniqueName = ArchiveStructureHelper.GetUniqueDirectoryName(targetBaseDir, singleRootFolder);
-                    string finalDestDir = Path.Combine(targetBaseDir, uniqueName);
+                    string cleanRoot = singleRootFolder.Trim('/', '\\', ' ');
+                    string extractedSourceDir = Path.Combine(tempExtractDir, cleanRoot);
 
-                    if (string.Compare(uniqueName, singleRootFolder, StringComparison.OrdinalIgnoreCase) != 0)
+                    if (Directory.Exists(extractedSourceDir))
                     {
-                        Log($"    [RENOMBRADO] Carpeta raíz '{singleRootFolder}' ya existe en destino. Renombrando a '{uniqueName}'.", LogLevel.Warning);
+                        string uniqueName = ArchiveStructureHelper.GetUniqueDirectoryName(targetBaseDir, cleanRoot);
+                        string finalDestDir = Path.Combine(targetBaseDir, uniqueName);
+
+                        if (string.Compare(uniqueName, cleanRoot, StringComparison.OrdinalIgnoreCase) != 0)
+                        {
+                            Log($"    [RENOMBRADO] Carpeta raíz '{cleanRoot}' ya existe en destino. Renombrando a '{uniqueName}'.", LogLevel.Warning);
+                        }
+                        else
+                        {
+                            Log($"    Estructura: Extrayendo directamente directorio raíz '{cleanRoot}'.");
+                        }
+
+                        FileSystemHelper.MoveDirectoryContent(extractedSourceDir, finalDestDir);
+                        FileSystemHelper.SafeDeleteDirectory(tempExtractDir);
                     }
                     else
                     {
-                        Log($"    Estructura: Extrayendo directamente directorio raíz '{singleRootFolder}'.");
-                    }
+                        string cleanBase = cleanBaseName.Trim('/', '\\', ' ');
+                        string uniqueName = ArchiveStructureHelper.GetUniqueDirectoryName(targetBaseDir, cleanBase);
+                        string finalDestDir = Path.Combine(targetBaseDir, uniqueName);
 
-                    FileSystemHelper.MoveDirectoryContent(extractedSourceDir, finalDestDir);
-                    FileSystemHelper.SafeDeleteDirectory(tempExtractDir);
+                        if (string.Compare(uniqueName, cleanBase, StringComparison.OrdinalIgnoreCase) != 0)
+                        {
+                            Log($"    [RENOMBRADO] Carpeta '{cleanBase}' ya existe en destino. Renombrando a '{uniqueName}'.", LogLevel.Warning);
+                        }
+
+                        FileSystemHelper.MoveDirectoryContent(tempExtractDir, finalDestDir);
+                    }
                 }
                 else
                 {
-                    string uniqueName = ArchiveStructureHelper.GetUniqueDirectoryName(targetBaseDir, cleanBaseName);
+                    string cleanBase = cleanBaseName.Trim('/', '\\', ' ');
+                    string uniqueName = ArchiveStructureHelper.GetUniqueDirectoryName(targetBaseDir, cleanBase);
                     string finalDestDir = Path.Combine(targetBaseDir, uniqueName);
 
-                    if (string.Compare(uniqueName, cleanBaseName, StringComparison.OrdinalIgnoreCase) != 0)
+                    if (string.Compare(uniqueName, cleanBase, StringComparison.OrdinalIgnoreCase) != 0)
                     {
-                        Log($"    [RENOMBRADO] Carpeta '{cleanBaseName}' ya existe en destino. Renombrando a '{uniqueName}'.", LogLevel.Warning);
+                        Log($"    [RENOMBRADO] Carpeta '{cleanBase}' ya existe en destino. Renombrando a '{uniqueName}'.", LogLevel.Warning);
                     }
                     else
                     {
-                        Log($"    Estructura: Creando carpeta contenedora '{cleanBaseName}'.");
+                        Log($"    Estructura: Creando carpeta contenedora '{cleanBase}'.");
                     }
 
                     FileSystemHelper.MoveDirectoryContent(tempExtractDir, finalDestDir);

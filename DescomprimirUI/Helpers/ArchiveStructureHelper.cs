@@ -26,7 +26,7 @@ namespace DescomprimirUI.Helpers
             {
                 if (string.IsNullOrEmpty(item.Path)) continue;
 
-                ReadOnlySpan<char> span = item.Path.AsSpan().TrimStart('/');
+                ReadOnlySpan<char> span = item.Path.AsSpan().TrimStart('/').TrimStart('\\');
                 if (span.IsEmpty) continue;
 
                 int slashIndex = span.IndexOfAny('/', '\\');
@@ -51,16 +51,16 @@ namespace DescomprimirUI.Helpers
                 return null;
             }
 
-            string singleRoot = rootEntries.First();
+            string singleRoot = rootEntries.First().Trim('/', '\\', ' ');
 
             // Verificar que la única raíz sea efectivamente un directorio
             bool isFolder = false;
             foreach (var item in items)
             {
                 if (string.IsNullOrEmpty(item.Path)) continue;
-                ReadOnlySpan<char> span = item.Path.AsSpan().TrimStart('/');
+                ReadOnlySpan<char> span = item.Path.AsSpan().TrimStart('/').TrimStart('\\');
 
-                if (item.IsDirectory && span.TrimEnd('/').Equals(singleRoot.AsSpan(), StringComparison.OrdinalIgnoreCase))
+                if (item.IsDirectory && span.TrimEnd('/').TrimEnd('\\').Equals(singleRoot.AsSpan(), StringComparison.OrdinalIgnoreCase))
                 {
                     isFolder = true;
                     break;
@@ -82,6 +82,9 @@ namespace DescomprimirUI.Helpers
         /// </summary>
         public static string GetUniqueDirectoryName(string baseDir, string preferredName)
         {
+            if (string.IsNullOrWhiteSpace(preferredName)) preferredName = "Extracted";
+            preferredName = preferredName.Trim('/', '\\', ' ');
+
             string targetPath = Path.Combine(baseDir, preferredName);
             if (!Directory.Exists(targetPath)) return preferredName;
 
@@ -100,6 +103,9 @@ namespace DescomprimirUI.Helpers
         /// </summary>
         public static string GetUniqueFileName(string baseDir, string preferredFileName)
         {
+            if (string.IsNullOrWhiteSpace(preferredFileName)) preferredFileName = "file.bin";
+            preferredFileName = preferredFileName.Trim('/', '\\', ' ');
+
             string targetPath = Path.Combine(baseDir, preferredFileName);
             if (!File.Exists(targetPath)) return preferredFileName;
 

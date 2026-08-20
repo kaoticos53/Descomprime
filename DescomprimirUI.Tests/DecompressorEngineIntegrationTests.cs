@@ -326,6 +326,43 @@ namespace DescomprimirUI.Tests
         }
 
         [Fact]
+        public async Task RunDecompressionAsync_WhenDestinationSingleRootAlreadyExists_RenamesAndCompletesCleanly()
+        {
+            // Arrange
+            // Pre-crear 'Game' en destino
+            string existingGameDest = Path.Combine(_destDir, "Game");
+            Directory.CreateDirectory(existingGameDest);
+            File.WriteAllText(Path.Combine(existingGameDest, "old_version.txt"), "v1");
+
+            // Crear archivo comprimido que contiene raíz 'Game'
+            string zipPath = Path.Combine(_sourceDir, "game_v2.zip");
+            CreateSampleZipArchive(zipPath, new Dictionary<string, string>
+            {
+                { "Game/new_version.txt", "v2" },
+                { "Game/data.bin", "10101" }
+            });
+
+            var engine = new DecompressorEngine();
+
+            // Act
+            await engine.RunDecompressionAsync(_sourceDir, _destDir, 10, CancellationToken.None);
+
+            // Assert
+            // 1. La carpeta existente permanece intacta
+            Assert.True(File.Exists(Path.Combine(existingGameDest, "old_version.txt")));
+
+            // 2. La nueva carpeta se extrae renombrada como 'Game_1'
+            string renamedGameDest = Path.Combine(_destDir, "Game_1");
+            Assert.True(Directory.Exists(renamedGameDest));
+            Assert.True(File.Exists(Path.Combine(renamedGameDest, "new_version.txt")));
+            Assert.Equal("v2", File.ReadAllText(Path.Combine(renamedGameDest, "new_version.txt")));
+            Assert.True(File.Exists(Path.Combine(renamedGameDest, "data.bin")));
+
+            // 3. El comprimido se movió a _done
+            Assert.True(File.Exists(Path.Combine(_sourceDir, "_done", "game_v2.zip")));
+        }
+
+        [Fact]
         public async Task RunDecompressionAsync_WhenCancelled_HaltsExecutionCleanly()
         {
             // Arrange

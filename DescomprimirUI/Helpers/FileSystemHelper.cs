@@ -14,6 +14,8 @@ namespace DescomprimirUI.Helpers
         /// </summary>
         public static void MoveDirectoryContent(string sourceDir, string destDir)
         {
+            if (string.IsNullOrEmpty(sourceDir) || !Directory.Exists(sourceDir)) return;
+
             if (!Directory.Exists(destDir))
             {
                 Directory.CreateDirectory(destDir);
@@ -50,26 +52,35 @@ namespace DescomprimirUI.Helpers
         }
 
         /// <summary>
-        /// Mueve un directorio completo a una carpeta destino resolviendo colisiones de nombres de forma segura.
+        /// Mueve un directorio completo a una carpeta destino resolviendo colisiones de nombres de forma segura sin bloquear la ejecución.
         /// </summary>
         public static string MoveDirectorySafely(string sourceDir, string destParentDir)
         {
+            if (string.IsNullOrEmpty(sourceDir) || !Directory.Exists(sourceDir)) return null;
+
             if (!Directory.Exists(destParentDir))
             {
                 Directory.CreateDirectory(destParentDir);
             }
 
-            string folderName = Path.GetFileName(sourceDir);
+            string folderName = Path.GetFileName(sourceDir.TrimEnd('/', '\\'));
             string uniqueFolderName = ArchiveStructureHelper.GetUniqueDirectoryName(destParentDir, folderName);
             string targetPath = Path.Combine(destParentDir, uniqueFolderName);
 
             try
             {
-                Directory.Move(sourceDir, targetPath);
+                if (!Directory.Exists(targetPath))
+                {
+                    Directory.Move(sourceDir, targetPath);
+                }
+                else
+                {
+                    MoveDirectoryContent(sourceDir, targetPath);
+                }
             }
             catch
             {
-                // Fallback cross-volume
+                // Fallback cross-volume / permisos / archivos bloqueados
                 MoveDirectoryContent(sourceDir, targetPath);
             }
 
@@ -81,6 +92,8 @@ namespace DescomprimirUI.Helpers
         /// </summary>
         public static string MoveFileSafely(string sourceFilePath, string destDirectoryPath, bool overwrite = false)
         {
+            if (string.IsNullOrEmpty(sourceFilePath) || !File.Exists(sourceFilePath)) return null;
+
             if (!Directory.Exists(destDirectoryPath))
             {
                 Directory.CreateDirectory(destDirectoryPath);
@@ -112,6 +125,8 @@ namespace DescomprimirUI.Helpers
         /// </summary>
         public static void CopyFileSafely(string sourceFilePath, string destDirectoryPath, bool overwrite = true)
         {
+            if (string.IsNullOrEmpty(sourceFilePath) || !File.Exists(sourceFilePath)) return;
+
             if (!Directory.Exists(destDirectoryPath))
             {
                 Directory.CreateDirectory(destDirectoryPath);
@@ -129,7 +144,7 @@ namespace DescomprimirUI.Helpers
         /// </summary>
         public static void SafeDeleteDirectory(string dirPath)
         {
-            if (!Directory.Exists(dirPath)) return;
+            if (string.IsNullOrEmpty(dirPath) || !Directory.Exists(dirPath)) return;
 
             for (int attempt = 0; attempt < 3; attempt++)
             {

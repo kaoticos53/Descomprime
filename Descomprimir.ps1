@@ -666,15 +666,38 @@ foreach ($unit in $workUnits) {
             }
             
             if ($singleRootFolder -ne $null) {
-                $extractedSourceDir = Join-Path $tempExtractDir $singleRootFolder
-                $uniqueName = Get-UniqueDirectoryName -BaseDir $targetBaseDir -PreferredName $singleRootFolder
+                $cleanRoot = $singleRootFolder.Trim('/', '\', ' ')
+                $extractedSourceDir = Join-Path $tempExtractDir $cleanRoot
+                
+                if (Test-Path $extractedSourceDir) {
+                    $uniqueName = Get-UniqueDirectoryName -BaseDir $targetBaseDir -PreferredName $cleanRoot
+                    $finalDestDir = Join-Path $targetBaseDir $uniqueName
+                    
+                    if ($uniqueName -ne $cleanRoot) {
+                        Write-Host "    [RENOMBRADO] La carpeta '$cleanRoot' ya existe. Renombrando a '$uniqueName'." -ForegroundColor Yellow
+                    }
+                    
+                    Move-DirectoryContent -Source $extractedSourceDir -Destination $finalDestDir
+                    [System.IO.Directory]::Delete($tempExtractDir, $true)
+                } else {
+                    $cleanBase = $cleanBaseName.Trim('/', '\', ' ')
+                    $uniqueName = Get-UniqueDirectoryName -BaseDir $targetBaseDir -PreferredName $cleanBase
+                    $finalDestDir = Join-Path $targetBaseDir $uniqueName
+                    
+                    if ($uniqueName -ne $cleanBase) {
+                        Write-Host "    [RENOMBRADO] La carpeta '$cleanBase' ya existe. Renombrando a '$uniqueName'." -ForegroundColor Yellow
+                    }
+                    
+                    Move-DirectoryContent -Source $tempExtractDir -Destination $finalDestDir
+                }
+            } else {
+                $cleanBase = $cleanBaseName.Trim('/', '\', ' ')
+                $uniqueName = Get-UniqueDirectoryName -BaseDir $targetBaseDir -PreferredName $cleanBase
                 $finalDestDir = Join-Path $targetBaseDir $uniqueName
                 
-                Move-DirectoryContent -Source $extractedSourceDir -Destination $finalDestDir
-                [System.IO.Directory]::Delete($tempExtractDir, $true)
-            } else {
-                $uniqueName = Get-UniqueDirectoryName -BaseDir $targetBaseDir -PreferredName $cleanBaseName
-                $finalDestDir = Join-Path $targetBaseDir $uniqueName
+                if ($uniqueName -ne $cleanBase) {
+                    Write-Host "    [RENOMBRADO] La carpeta '$cleanBase' ya existe. Renombrando a '$uniqueName'." -ForegroundColor Yellow
+                }
                 
                 Move-DirectoryContent -Source $tempExtractDir -Destination $finalDestDir
             }
